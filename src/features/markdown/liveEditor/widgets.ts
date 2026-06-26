@@ -427,17 +427,20 @@ export function tableRangeAt(view: EditorView, pos: number): { from: number; to:
   return { from: doc.lineAt(node.from).from, to: doc.lineAt(Math.min(node.to, doc.length)).to };
 }
 
-/** Read the whole editable table back from the DOM into a model (cell text only; aligns are not
- *  cell-editable, so they are passed through unchanged from the parsed model). */
+/** Read the whole editable table back from the DOM into a model. `aligns` is passed through from
+ *  the current source (cells don't carry alignment text). Uses `innerText`, not `textContent`: a
+ *  multi-line paste makes WebKit insert `<br>`/`<div>`, and `textContent` would flatten `a<br>b`
+ *  into `ab` (silently merging two lines); `innerText` yields `a\nb`, which `escapeCell` then
+ *  collapses to a space — cells are single-line, so the boundary is kept, not lost. */
 function tableModelFromDOM(wrap: HTMLElement, aligns: TableAlign[]): TableModel {
   const table = wrap.querySelector("table");
   if (!table) return { header: [], aligns, rows: [] };
   const header = Array.from(
     table.querySelectorAll<HTMLElement>("thead th"),
-    (c) => c.textContent ?? "",
+    (c) => c.innerText ?? "",
   );
   const rows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"), (tr) =>
-    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td) => td.textContent ?? ""),
+    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td) => td.innerText ?? ""),
   );
   return { header, aligns, rows };
 }
@@ -554,7 +557,18 @@ export class TableWidget extends WidgetType {
       // separator row only) → reconcile textAlign too, else the menu action wouldn't show.
       const align = model.aligns[col];
       cell.style.textAlign = align ?? "";
-      if (cell !== active && cell.textContent !== text) cell.textContent = text;
+      if (cell.textContent === text) return; // already matches (the normal-typing no-op)
+      if (cell === active) {
+        // The focused cell's DOM differs from the model. During the user's own typing the commit
+        // serializes from this DOM, so model === DOM and we returned above. Reaching here means an
+        // undo/redo or external change reverted the doc while this cell stayed focused → its DOM is
+        // stale (the "Cmd+Z shows old text, keep typing resurrects it" bug). Sync it, then put the
+        // caret back at the end so editing continues on the corrected text.
+        cell.textContent = text;
+        focusCellEnd(cell);
+      } else {
+        cell.textContent = text;
+      }
     };
     model.header.forEach((text, c) => sync(headerCells[c], text, c));
     bodyRows.forEach((tr, r) => {
@@ -626,18 +640,31 @@ export class TableWidget extends WidgetType {
       });
       return wrap;
     }
-    this.wireEditing(view, wrap, aligns);
+    this.wireEditing(view, wrap);
     return wrap;
   }
   /** Attach the Level B edit handlers (delegated on the wrap; input/composition bubble). */
-  private wireEditing(view: EditorView, wrap: HTMLElement, aligns: TableAlign[]): void {
+  private wireEditing(view: EditorView, wrap: HTMLElement): void {
     let composing = false;
-    const commit = () => {
-      const next = serializeTable(tableModelFromDOM(wrap, aligns));
+    // Resolve the table's CURRENT source range + column alignments fresh on every commit/append.
+    // Aligns must NOT be captured in this closure: the "set column align" command edits only the
+    // separator row and applies via updateDOM (no rebuild → this closure keeps living), so a
+    // captured aligns would go stale and silently rewrite the alignment back to the old value on
+    // the next cell edit or add-row — corrupting the user's file.
+    const currentTable = (): { range: { from: number; to: number }; aligns: TableAlign[] } => {
       const range = tableRangeAt(view, view.posAtDOM(wrap)) ?? {
         from: this.from,
         to: this.from + this.source.length,
       };
+      const aligns =
+        parseTableModel(view.state.doc.sliceString(range.from, range.to))?.aligns ??
+        this.model?.aligns ??
+        [];
+      return { range, aligns };
+    };
+    const commit = () => {
+      const { range, aligns } = currentTable();
+      const next = serializeTable(tableModelFromDOM(wrap, aligns));
       // No-op guard: skip the dispatch (and its undo entry) when nothing changed.
       if (view.state.doc.sliceString(range.from, range.to) === next) return;
       // userEvent input.type → merges consecutive keystrokes into one undo step and marks the
@@ -666,13 +693,10 @@ export class TableWidget extends WidgetType {
     // we re-find the rebuilt wrap (same source position) and focus the new row's cell. The sync
     // attempt usually wins (CM6 updates the DOM during dispatch); the double-rAF is a fallback.
     const appendRow = (focusCol: number) => {
+      const { range, aligns } = currentTable();
       const model = tableModelFromDOM(wrap, aligns);
       model.rows.push(model.header.map(() => ""));
       const next = serializeTable(model);
-      const range = tableRangeAt(view, view.posAtDOM(wrap)) ?? {
-        from: this.from,
-        to: this.from + this.source.length,
-      };
       const tableFrom = range.from;
       view.dispatch({
         changes: { from: range.from, to: range.to, insert: next },
@@ -692,6 +716,11 @@ export class TableWidget extends WidgetType {
       if (!focusNewRow()) requestAnimationFrame(() => requestAnimationFrame(focusNewRow));
     };
     wrap.addEventListener("keydown", (event) => {
+      // IME composition: a CJK candidate is confirmed with Enter (and paged with Tab). Let the IME
+      // handle those — hijacking them here (preventDefault + stopPropagation → jump/add-row) drops
+      // the candidate, and stopPropagation would also rob CM6's own composition guards. keyCode 229
+      // is the legacy "input pending" signal Safari / WebView2 still emit during composition.
+      if (event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement;
       if (event.key === "Tab") {
         // stopPropagation so CM6's indentWithTab keymap doesn't ALSO fire (keymap ignores the

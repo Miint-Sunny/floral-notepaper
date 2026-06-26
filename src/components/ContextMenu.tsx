@@ -207,7 +207,14 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       }
     } else {
       target?.focus();
-      document.execCommand(command);
+      if (command === "paste") {
+        // execCommand("paste") is blocked in WKWebView (security) → silently no-ops. Read the
+        // clipboard ourselves and insert as text (works in a contenteditable, e.g. a table cell).
+        const text = await readText();
+        if (text) document.execCommand("insertText", false, text);
+      } else {
+        document.execCommand(command);
+      }
     }
 
     dismissMenu();
@@ -345,7 +352,13 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
             left: menu.x,
             top: menu.y,
           }}
-          onMouseDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => {
+            // preventDefault keeps focus (and thus the selection) on the underlying contenteditable
+            // cell / field, so copy/cut act on the real selection instead of a collapsed one after
+            // focus jumps to the menu button (WebKit clears the selection on contenteditable blur).
+            event.preventDefault();
+            event.stopPropagation();
+          }}
         >
           {items.map((item, index) =>
             "separator" in item ? (
