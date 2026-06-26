@@ -417,14 +417,6 @@ export class ImageWidget extends WidgetType {
   }
 }
 
-/** Structural signature for the editable widget's `eq` — a content keystroke must NOT change it
- *  (same shape → CM6 reuses the DOM → contenteditable caret/IME survive); adding a row/column
- *  must (different shape → CM6 rebuilds). Excludes cell text on purpose. */
-function tableStructureKey(model: TableModel | null): string {
-  if (!model) return "null";
-  return `${model.header.length}x${model.rows.length}:${model.aligns.map((a) => a ?? "_").join(",")}`;
-}
-
 /** The source range of the Table node covering `pos`, computed at runtime (cell edits shift the
  *  cached offset). Walks the syntax tree up to the Table node, then snaps to full lines. */
 function tableRangeAt(view: EditorView, pos: number): { from: number; to: number } | null {
@@ -508,9 +500,9 @@ function findTableWrap(view: EditorView, pos: number): HTMLElement | null {
  * cell and the table never swaps to source. On input the WHOLE table is read from the DOM,
  * re-serialized through `serializeTable` (byte fidelity locked by tableModel's fuzz suite) and the
  * table's source range — found at runtime via `posAtDOM` + the syntax tree — is replaced in one
- * `input.type` transaction. `eq` is structure-only, so a keystroke yields an equal widget → CM6
- * keeps the DOM → the contenteditable caret + IME composition survive. A composition gate defers
- * the rewrite until the IME ends.
+ * `input.type` transaction. `updateDOM` then patches the cells in place (skipping the focused one),
+ * so the caret + IME composition survive a keystroke while undo / external edits still show up. A
+ * composition gate defers the rewrite until the IME ends.
  *
  * ★ The interaction layer (contenteditable inside a CM6 block widget, IME, focus across rebuilds)
  * MUST be verified on the real WKWebView — the headless suite cannot exercise it. Byte fidelity of
@@ -528,18 +520,43 @@ export class TableWidget extends WidgetType {
     this.model = parseTableModel(source);
   }
   eq(other: TableWidget) {
-    if (
-      other.editable !== this.editable ||
-      other.from !== this.from ||
-      other.lineHeightPx !== this.lineHeightPx
-    ) {
-      return false;
+    return (
+      other.editable === this.editable &&
+      other.from === this.from &&
+      other.lineHeightPx === this.lineHeightPx &&
+      other.source === this.source
+    );
+  }
+  /**
+   * Sync the existing DOM to the new model instead of rebuilding — the key to making undo / any
+   * external content change show up WHILE a keystroke keeps its caret. (Earlier this widget used a
+   * structure-only `eq` to dodge rebuilds on keystroke, but that also dodged them on *undo* → the
+   * doc reverted yet the cell DOM stayed stale, so undo looked broken.) Now `eq` compares source, so
+   * any content change calls `updateDOM`: we patch each cell's text in place, skipping the focused
+   * cell (the user is typing there; the browser already shows it and we must not move the caret).
+   * A structure change (row/col added) can't be reconciled in place → return false so CM6 rebuilds
+   * (focus is then restored by the appendRow path).
+   */
+  updateDOM(dom: HTMLElement, _view: EditorView): boolean {
+    if (!this.editable) return false; // read-only: cheap to rebuild, no caret to protect
+    const model = this.model;
+    const table = dom.querySelector("table");
+    if (!model || !table) return false;
+    const headerCells = Array.from(table.querySelectorAll<HTMLElement>("thead th"));
+    const bodyRows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"));
+    if (headerCells.length !== model.header.length || bodyRows.length !== model.rows.length) {
+      return false; // structure changed → let CM6 rebuild
     }
-    // Editable: structure-only so a content keystroke reuses the DOM (the edited text lives in the
-    // contenteditable cells, not in this.source). Read-only: compare source so content re-renders.
-    return this.editable
-      ? tableStructureKey(other.model) === tableStructureKey(this.model)
-      : other.source === this.source;
+    const active = document.activeElement;
+    const sync = (cell: HTMLElement | undefined, text: string) => {
+      if (cell && cell !== active && cell.textContent !== text) cell.textContent = text;
+    };
+    model.header.forEach((text, i) => sync(headerCells[i], text));
+    bodyRows.forEach((tr, r) => {
+      const tds = tr.querySelectorAll<HTMLElement>("td");
+      model.header.forEach((_, c) => sync(tds[c], model.rows[r]?.[c] ?? ""));
+    });
+    return true;
   }
   /**
    * One rendered row ≈ one editor line (0.93em text + 0.35em×2 cell padding ≈ the default
@@ -672,7 +689,10 @@ export class TableWidget extends WidgetType {
     wrap.addEventListener("keydown", (event) => {
       const target = event.target as HTMLElement;
       if (event.key === "Tab") {
+        // stopPropagation so CM6's indentWithTab keymap doesn't ALSO fire (keymap ignores the
+        // widget's ignoreEvent) and clobber the row-add. preventDefault stops the focus-out default.
         event.preventDefault();
+        event.stopPropagation();
         const cells = Array.from(
           wrap.querySelectorAll<HTMLElement>(
             'th[contenteditable="true"], td[contenteditable="true"]',
@@ -684,9 +704,10 @@ export class TableWidget extends WidgetType {
         // Tab past the very last cell → grow the table by one row (Typora / spreadsheet feel).
         else if (!event.shiftKey && idx === cells.length - 1) appendRow(0);
       } else if (event.key === "Enter") {
-        // Cells are single-line: block the newline. Enter moves down a row (appending one if at the
-        // bottom); Shift+Enter moves up.
+        // Cells are single-line: block the newline + stopPropagation so CM6's Enter command doesn't
+        // also run. Enter moves down a row (appending one if at the bottom); Shift+Enter moves up.
         event.preventDefault();
+        event.stopPropagation();
         if (event.shiftKey) {
           moveCellByRow(wrap, target, -1);
         } else if (!moveCellByRow(wrap, target, 1)) {

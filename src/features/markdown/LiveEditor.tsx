@@ -243,6 +243,9 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
   onSlowRenderRef.current = onSlowRender;
   // Latest measured code geometry (null until the view has mounted + been measured).
   const codeMetricsRef = useRef<CodeMetrics | null>(null);
+  // Lets the updateListener (built with the view) reach armSuppress (defined later in the same
+  // effect) so undo/redo can reuse the click scroll-freeze guard — see the updateListener below.
+  const armSuppressRef = useRef<(() => void) | null>(null);
 
   // Circuit breaker: if this doc was full-rendered and the layout took too long, tell the
   // host so it lowers + persists the threshold (next doc this size virtualizes instead).
@@ -366,6 +369,14 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
           editableCompartment.current.of(EditorView.editable.of(!readOnly)),
           cmPlaceholder(placeholder ?? ""),
           EditorView.updateListener.of((update) => {
+            // Undo/redo can fire CM6's scrollIntoView to a stale selection — after a table-cell edit
+            // the selection lives at the widget boundary, so undo teleports the viewport to line 1.
+            // Reuse the click scroll-freeze guard to pin the viewport across the undo/redo measure.
+            if (
+              update.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))
+            ) {
+              armSuppressRef.current?.();
+            }
             if (update.docChanged) {
               // 外部 value 同步（切换笔记/文件）不算用户编辑，不上报 onChange（不标脏）；
               // 真实键入、撤销/重做等不带此注解，照常上报。
@@ -428,6 +439,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       window.clearTimeout(clearTimer);
       clearTimer = window.setTimeout(() => setNoClickScroll(false), 1500);
     };
+    armSuppressRef.current = armSuppress; // updateListener (undo/redo) reuses this guard
     const endGuard = () => {
       window.clearTimeout(clearTimer);
       setNoClickScroll(false);
@@ -474,6 +486,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       view.contentDOM.removeEventListener("compositionend", onCompositionEnd, true);
       window.clearTimeout(clearTimer);
       if (pinRaf) cancelAnimationFrame(pinRaf);
+      armSuppressRef.current = null;
       view.destroy();
       viewRef.current = null;
     };
