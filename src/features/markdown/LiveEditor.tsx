@@ -266,6 +266,10 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       codeWrap: codeWrapRef.current,
       codeMetrics: codeMetricsRef.current,
       renderHtml: renderHtmlRef.current,
+      // Default line height (px) for the table widget's off-screen height estimate. Undefined on
+      // first mount (view not yet constructed) → widget falls back to a constant; applyCodeMetrics
+      // reconfigures with the real value on the first post-mount frame.
+      editorLineHeight: viewRef.current?.defaultLineHeight,
       // Freeze decoration rebuilds while an IME composition is in progress (see livePreview).
       isComposing: () => viewRef.current?.composing ?? false,
     });

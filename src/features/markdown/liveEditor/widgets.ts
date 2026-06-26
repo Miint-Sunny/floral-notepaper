@@ -6,6 +6,7 @@ import {
   getLoadedLanguage,
   highlightCodeToLines,
 } from "./codeHighlight";
+import { parseTableModel, type TableModel } from "./tableModel";
 import DOMPurify from "dompurify";
 
 const COPY_ICON =
@@ -415,70 +416,44 @@ export class ImageWidget extends WidgetType {
   }
 }
 
-interface TableModel {
-  aligns: Array<"left" | "center" | "right" | null>;
-  header: string[];
-  rows: string[][];
-}
-
-function splitRow(line: string): string[] {
-  let s = line.trim();
-  if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|")) s = s.slice(0, -1);
-  const cells: string[] = [];
-  let current = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === "\\" && i + 1 < s.length) {
-      current += ch + s[i + 1];
-      i++;
-      continue;
-    }
-    if (ch === "|") {
-      cells.push(current.trim());
-      current = "";
-    } else {
-      current += ch;
-    }
-  }
-  cells.push(current.trim());
-  return cells;
-}
-
-function parseAlign(spec: string): "left" | "center" | "right" | null {
-  const s = spec.trim();
-  const left = s.startsWith(":");
-  const right = s.endsWith(":");
-  if (left && right) return "center";
-  if (right) return "right";
-  if (left) return "left";
-  return null;
-}
-
-export function parseTable(source: string): TableModel | null {
-  const lines = source.split("\n").filter((l) => l.trim().length > 0);
-  if (lines.length < 2) return null;
-  const header = splitRow(lines[0]);
-  const aligns = splitRow(lines[1]).map(parseAlign);
-  const rows = lines.slice(2).map(splitRow);
-  return { header, aligns, rows };
-}
-
-/** Renders a GFM pipe table. Clicking moves the cursor into the source. */
+/**
+ * Renders a GFM pipe table read-only via the fuzz-hardened `tableModel` (the same
+ * parse/serialize the editable path uses — no duplicate parser). Clicking drops the cursor
+ * into the source (swap-to-source). Reports an `estimatedHeight` so an off-screen table is
+ * not under-estimated to ~0 — the same anti-jump lever as `CodeBlockWidget` (task #8).
+ */
 export class TableWidget extends WidgetType {
+  private readonly model: TableModel | null;
   constructor(
     readonly source: string,
     readonly from: number,
+    readonly lineHeightPx: number,
   ) {
     super();
+    this.model = parseTableModel(source);
   }
   eq(other: TableWidget) {
-    return other.source === this.source && other.from === this.from;
+    return (
+      other.source === this.source &&
+      other.from === this.from &&
+      other.lineHeightPx === this.lineHeightPx
+    );
+  }
+  /**
+   * One rendered row ≈ one editor line (0.93em text + 0.35em×2 cell padding ≈ the default
+   * line height) plus ~1 line for the wrap's vertical margin. Approximate on purpose: tables
+   * are not the teleport main driver, this just keeps CM6's off-screen height map honest.
+   */
+  get estimatedHeight() {
+    const rowCount = this.model
+      ? 1 + this.model.rows.length
+      : this.source.split("\n").filter((l) => l.trim().length > 0).length;
+    return rowCount * this.lineHeightPx + this.lineHeightPx;
   }
   toDOM(view: EditorView) {
     const wrap = document.createElement("div");
     wrap.className = "cm-md-table-wrap";
-    const model = parseTable(this.source);
+    const model = this.model;
     if (!model) {
       wrap.textContent = this.source;
       return wrap;

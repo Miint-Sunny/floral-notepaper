@@ -39,6 +39,8 @@ export interface LivePreviewOptions {
   isComposing?: () => boolean;
   /** Render raw HTML (HTMLBlock/HTMLTag) as sanitized read-only widgets — default off (gated). */
   renderHtml?: boolean;
+  /** Editor default line height (px), so the table widget can estimate its off-screen height. */
+  editorLineHeight?: number;
 }
 
 /**
@@ -413,7 +415,7 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
             const source = doc.sliceString(lineFrom, lineTo);
             decorations.push(
               Decoration.replace({
-                widget: new TableWidget(source, lineFrom),
+                widget: new TableWidget(source, lineFrom, options.editorLineHeight ?? 24),
                 block: true,
               }).range(lineFrom, lineTo),
             );
