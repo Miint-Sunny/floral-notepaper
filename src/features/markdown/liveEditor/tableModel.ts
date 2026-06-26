@@ -178,3 +178,77 @@ export function isEditableTable(model: TableModel): boolean {
   if (model.aligns.length !== model.header.length) return false;
   return model.rows.every((r) => r.length <= model.header.length);
 }
+
+// ===== Structural transforms (right-click table ops). All pure; the caller serializes + replaces
+// the source range. Body-row indices only (the header row is structural, never inserted/deleted). =====
+
+/** Pad a row to the header width so a column splice lands in the right place. */
+function padRow(row: string[], cols: number): string[] {
+  const out = row.slice();
+  while (out.length < cols) out.push("");
+  return out;
+}
+
+/** Insert an empty body row at `at` (clamped). */
+export function insertRow(model: TableModel, at: number): TableModel {
+  const rows = model.rows.slice();
+  const idx = Math.max(0, Math.min(at, rows.length));
+  rows.splice(
+    idx,
+    0,
+    Array.from({ length: model.header.length }, () => ""),
+  );
+  return { ...model, rows };
+}
+
+/** Insert an empty column at `at` (clamped) across header, aligns and every body row. */
+export function insertColumn(model: TableModel, at: number): TableModel {
+  const cols = model.header.length;
+  const idx = Math.max(0, Math.min(at, cols));
+  const header = model.header.slice();
+  header.splice(idx, 0, "");
+  const aligns = model.aligns.slice();
+  aligns.splice(idx, 0, null);
+  const rows = model.rows.map((r) => {
+    const nr = padRow(r, cols);
+    nr.splice(idx, 0, "");
+    return nr;
+  });
+  return { header, aligns, rows };
+}
+
+/** Delete body row `at`. No-op if out of range. */
+export function deleteRow(model: TableModel, at: number): TableModel {
+  if (at < 0 || at >= model.rows.length) return model;
+  const rows = model.rows.slice();
+  rows.splice(at, 1);
+  return { ...model, rows };
+}
+
+/** Delete column `at`. No-op if it would leave zero columns (delete the whole table instead). */
+export function deleteColumn(model: TableModel, at: number): TableModel {
+  if (model.header.length <= 1 || at < 0 || at >= model.header.length) return model;
+  const header = model.header.slice();
+  header.splice(at, 1);
+  const aligns = model.aligns.slice();
+  aligns.splice(at, 1);
+  const rows = model.rows.map((r) => {
+    const nr = r.slice();
+    if (at < nr.length) nr.splice(at, 1);
+    return nr;
+  });
+  return { header, aligns, rows };
+}
+
+/** Set column `at`'s alignment. No-op if out of range. */
+export function setColumnAlign(model: TableModel, at: number, align: TableAlign): TableModel {
+  if (at < 0 || at >= model.header.length) return model;
+  const aligns = model.aligns.slice();
+  aligns[at] = align;
+  return { ...model, aligns };
+}
+
+/** Default 2×2 table source inserted by the "insert table" command. */
+export function emptyTableSource(): string {
+  return serializeTable({ header: ["", ""], aligns: [null, null], rows: [["", ""]] });
+}

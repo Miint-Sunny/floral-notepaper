@@ -1,9 +1,15 @@
 import { describe, expect, test } from "vitest";
 import {
+  deleteColumn,
+  deleteRow,
+  emptyTableSource,
   escapeCell,
+  insertColumn,
+  insertRow,
   isEditableTable,
   parseTableModel,
   serializeTable,
+  setColumnAlign,
   splitRawCells,
   unescapeCell,
   type TableModel,
@@ -236,5 +242,72 @@ describe("round-trip fidelity (parse ∘ serialize)", () => {
     // Every original cell value is still present somewhere in the re-parsed table.
     const flat = [...(m2?.header ?? []), ...(m2?.rows.flat() ?? [])];
     for (const v of ["1", "2", "3", "4"]) expect(flat).toContain(v);
+  });
+});
+
+describe("structural transforms", () => {
+  const base: TableModel = {
+    header: ["A", "B"],
+    aligns: ["left", "center"],
+    rows: [
+      ["1", "2"],
+      ["3", "4"],
+    ],
+  };
+
+  test("insertRow adds an empty body row at the given index (clamped)", () => {
+    expect(insertRow(base, 1).rows).toEqual([
+      ["1", "2"],
+      ["", ""],
+      ["3", "4"],
+    ]);
+    expect(insertRow(base, 0).rows[0]).toEqual(["", ""]);
+    expect(insertRow(base, 99).rows.length).toBe(3); // clamped to end
+    expect(insertRow(base, 1).header).toEqual(base.header); // header untouched
+  });
+
+  test("insertColumn widens header, aligns and every row at the index", () => {
+    const m = insertColumn(base, 1);
+    expect(m.header).toEqual(["A", "", "B"]);
+    expect(m.aligns).toEqual(["left", null, "center"]);
+    expect(m.rows).toEqual([
+      ["1", "", "2"],
+      ["3", "", "4"],
+    ]);
+  });
+
+  test("deleteRow removes the body row; out-of-range is a no-op", () => {
+    expect(deleteRow(base, 0).rows).toEqual([["3", "4"]]);
+    expect(deleteRow(base, 5)).toEqual(base);
+  });
+
+  test("deleteColumn removes the column everywhere; refuses to drop the last column", () => {
+    const m = deleteColumn(base, 0);
+    expect(m.header).toEqual(["B"]);
+    expect(m.aligns).toEqual(["center"]);
+    expect(m.rows).toEqual([["2"], ["4"]]);
+    expect(deleteColumn({ header: ["only"], aligns: [null], rows: [["x"]] }, 0).header).toEqual([
+      "only",
+    ]); // last column kept
+  });
+
+  test("setColumnAlign updates one column; out-of-range is a no-op", () => {
+    expect(setColumnAlign(base, 0, "right").aligns).toEqual(["right", "center"]);
+    expect(setColumnAlign(base, 9, "right")).toEqual(base);
+  });
+
+  test("transforms round-trip through serialize → parse without content loss", () => {
+    for (const m of [insertRow(base, 1), insertColumn(base, 0), deleteRow(base, 1)]) {
+      const reparsed = parseTableModel(serializeTable(m));
+      expect(reparsed).toEqual(m);
+    }
+  });
+
+  test("emptyTableSource parses back to a valid 2x2 editable table", () => {
+    const m = parseTableModel(emptyTableSource());
+    expect(m).not.toBeNull();
+    expect(m && isEditableTable(m)).toBe(true);
+    expect(m?.header.length).toBe(2);
+    expect(m?.rows).toEqual([["", ""]]);
   });
 });
