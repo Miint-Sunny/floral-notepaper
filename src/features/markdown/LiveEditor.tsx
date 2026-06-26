@@ -469,7 +469,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     const onTableCommand = (event: Event) => {
       const command = (event as CustomEvent<{ command: TableCommand }>).detail?.command;
       if (!command) return;
-      const ctx = getTableCellContext(event.target as HTMLElement);
+      const ctx = getTableCellContext(event.target as HTMLElement, view);
       if (ctx) runTableCommand(ctx, command);
     };
     const onInsertTable = (event: Event) => {

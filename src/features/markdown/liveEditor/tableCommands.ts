@@ -1,4 +1,4 @@
-import { EditorView } from "@codemirror/view";
+import type { EditorView } from "@codemirror/view";
 import {
   deleteColumn,
   deleteRow,
@@ -14,11 +14,11 @@ import {
 import { findTableWrap, focusCellEnd, tableRangeAt } from "./widgets";
 
 /**
- * Bridges the React right-click menu to an editable live-mode table. The menu lives outside
- * CodeMirror, so it locates the table from the clicked DOM cell (`EditorView.findFromDOM`); each
- * command transforms the parsed model, re-serializes (byte fidelity locked by tableModel's fuzz
- * suite) and replaces the table's source range, then restores contenteditable focus to the cell the
- * user would expect — after CM6 rebuilds the restructured widget (the appendRow focus-restore path).
+ * Bridges the React right-click menu to an editable live-mode table. The menu (eager bundle, no CM6
+ * access) fires a CustomEvent on the clicked cell; LiveEditor catches it and calls these with the
+ * cell + its own `view`. Each command resolves the cell context, transforms the parsed model,
+ * re-serializes (byte fidelity locked by tableModel's fuzz suite) and replaces the table's source
+ * range, then restores contenteditable focus to the cell the user would expect after CM6 re-renders.
  */
 export interface TableCellContext {
   view: EditorView;
@@ -37,13 +37,18 @@ export interface TableCellContext {
 const CELL_SELECTOR =
   '.cm-md-table-wrap th[contenteditable="true"], .cm-md-table-wrap td[contenteditable="true"]';
 
-/** If `target` is inside an editable table cell, resolve its table + cell coordinates. */
-export function getTableCellContext(target: HTMLElement): TableCellContext | null {
+/** If `target` is inside an editable table cell, resolve its table + cell coordinates. The `view`
+ *  is passed in by the caller (LiveEditor owns it). Do NOT use `EditorView.findFromDOM(wrap)` here:
+ *  findFromDOM looks for `.cm-content` *inside* the node it's given, but `wrap` is a widget node
+ *  *inside* cm-content → it returns null, which silently killed every right-click table command
+ *  (rows were masked by the Tab fallback; columns had no fallback → "can't add columns"). */
+export function getTableCellContext(
+  target: HTMLElement,
+  view: EditorView,
+): TableCellContext | null {
   const cell = target.closest<HTMLElement>(CELL_SELECTOR);
   const wrap = cell?.closest<HTMLElement>(".cm-md-table-wrap");
   if (!cell || !wrap) return null;
-  const view = EditorView.findFromDOM(wrap);
-  if (!view) return null;
   const range = tableRangeAt(view, view.posAtDOM(wrap));
   if (!range) return null;
   const model = parseTableModel(view.state.doc.sliceString(range.from, range.to));

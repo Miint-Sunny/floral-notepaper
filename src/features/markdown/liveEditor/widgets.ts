@@ -688,43 +688,18 @@ export class TableWidget extends WidgetType {
       if (composing) return;
       commit();
     });
-    // Append an empty row (Tab past the last cell / Enter on the last row). Adding a row changes the
-    // structure → eq returns false → CM6 rebuilds the widget DOM → contenteditable focus is lost, so
-    // we re-find the rebuilt wrap (same source position) and focus the new row's cell. The sync
-    // attempt usually wins (CM6 updates the DOM during dispatch); the double-rAF is a fallback.
-    const appendRow = (focusCol: number) => {
-      const { range, aligns } = currentTable();
-      const model = tableModelFromDOM(wrap, aligns);
-      model.rows.push(model.header.map(() => ""));
-      const next = serializeTable(model);
-      const tableFrom = range.from;
-      view.dispatch({
-        changes: { from: range.from, to: range.to, insert: next },
-        userEvent: "input",
-      });
-      const focusNewRow = (): boolean => {
-        const cells = findTableWrap(view, tableFrom)?.querySelectorAll<HTMLElement>(
-          "tbody tr:last-child td",
-        );
-        const cell = cells?.[focusCol] ?? cells?.[0];
-        if (cell) {
-          focusCellEnd(cell);
-          return true;
-        }
-        return false;
-      };
-      if (!focusNewRow()) requestAnimationFrame(() => requestAnimationFrame(focusNewRow));
-    };
+    // Tab/Enter only NAVIGATE between existing cells — they do NOT add rows. All structure changes
+    // (insert/delete row & column) go through the right-click menu, so the behaviour is consistent;
+    // an asymmetric "Tab adds a row but Enter moves" was confusing. Both still preventDefault +
+    // stopPropagation so CM6's indentWithTab / Enter-newline don't fire inside the cell.
     wrap.addEventListener("keydown", (event) => {
       // IME composition: a CJK candidate is confirmed with Enter (and paged with Tab). Let the IME
-      // handle those — hijacking them here (preventDefault + stopPropagation → jump/add-row) drops
-      // the candidate, and stopPropagation would also rob CM6's own composition guards. keyCode 229
-      // is the legacy "input pending" signal Safari / WebView2 still emit during composition.
+      // handle those — hijacking them would drop the candidate, and stopPropagation would also rob
+      // CM6's own composition guards. keyCode 229 is the legacy "input pending" signal Safari /
+      // WebView2 still emit during composition.
       if (event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement;
       if (event.key === "Tab") {
-        // stopPropagation so CM6's indentWithTab keymap doesn't ALSO fire (keymap ignores the
-        // widget's ignoreEvent) and clobber the row-add. preventDefault stops the focus-out default.
         event.preventDefault();
         event.stopPropagation();
         const cells = Array.from(
@@ -732,25 +707,13 @@ export class TableWidget extends WidgetType {
             'th[contenteditable="true"], td[contenteditable="true"]',
           ),
         );
-        const idx = cells.indexOf(target);
-        const next = cells[idx + (event.shiftKey ? -1 : 1)];
+        const next = cells[cells.indexOf(target) + (event.shiftKey ? -1 : 1)];
         if (next) focusCellEnd(next);
-        // Tab past the very last cell → grow the table by one row (Typora / spreadsheet feel).
-        else if (!event.shiftKey && idx === cells.length - 1) appendRow(0);
       } else if (event.key === "Enter") {
-        // Cells are single-line: block the newline + stopPropagation so CM6's Enter command doesn't
-        // also run. Enter moves down a row (appending one if at the bottom); Shift+Enter moves up.
+        // Cells are single-line: block the newline; Enter / Shift+Enter move down / up a row.
         event.preventDefault();
         event.stopPropagation();
-        if (event.shiftKey) {
-          moveCellByRow(wrap, target, -1);
-        } else if (!moveCellByRow(wrap, target, 1)) {
-          const cell = target.closest("th,td") as HTMLElement | null;
-          const col = cell?.parentElement
-            ? Array.from(cell.parentElement.children).indexOf(cell)
-            : 0;
-          appendRow(col);
-        }
+        moveCellByRow(wrap, target, event.shiftKey ? -1 : 1);
       }
     });
   }
