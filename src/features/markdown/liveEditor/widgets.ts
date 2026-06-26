@@ -1,12 +1,13 @@
 import { EditorView, type Rect, WidgetType } from "@codemirror/view";
-import { foldEffect, foldedRanges, unfoldEffect } from "@codemirror/language";
+import { foldEffect, foldedRanges, syntaxTree, unfoldEffect } from "@codemirror/language";
+import type { SyntaxNode } from "@lezer/common";
 import {
   type CodeToken,
   ensureLanguage,
   getLoadedLanguage,
   highlightCodeToLines,
 } from "./codeHighlight";
-import { parseTableModel, type TableModel } from "./tableModel";
+import { parseTableModel, serializeTable, type TableAlign, type TableModel } from "./tableModel";
 import DOMPurify from "dompurify";
 
 const COPY_ICON =
@@ -416,11 +417,80 @@ export class ImageWidget extends WidgetType {
   }
 }
 
+/** Structural signature for the editable widget's `eq` — a content keystroke must NOT change it
+ *  (same shape → CM6 reuses the DOM → contenteditable caret/IME survive); adding a row/column
+ *  must (different shape → CM6 rebuilds). Excludes cell text on purpose. */
+function tableStructureKey(model: TableModel | null): string {
+  if (!model) return "null";
+  return `${model.header.length}x${model.rows.length}:${model.aligns.map((a) => a ?? "_").join(",")}`;
+}
+
+/** The source range of the Table node covering `pos`, computed at runtime (cell edits shift the
+ *  cached offset). Walks the syntax tree up to the Table node, then snaps to full lines. */
+function tableRangeAt(view: EditorView, pos: number): { from: number; to: number } | null {
+  let node: SyntaxNode | null = syntaxTree(view.state).resolveInner(pos, 1);
+  while (node && node.name !== "Table") node = node.parent;
+  if (!node) return null;
+  const doc = view.state.doc;
+  return { from: doc.lineAt(node.from).from, to: doc.lineAt(Math.min(node.to, doc.length)).to };
+}
+
+/** Read the whole editable table back from the DOM into a model (cell text only; aligns are not
+ *  cell-editable, so they are passed through unchanged from the parsed model). */
+function tableModelFromDOM(wrap: HTMLElement, aligns: TableAlign[]): TableModel {
+  const table = wrap.querySelector("table");
+  if (!table) return { header: [], aligns, rows: [] };
+  const header = Array.from(
+    table.querySelectorAll<HTMLElement>("thead th"),
+    (c) => c.textContent ?? "",
+  );
+  const rows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"), (tr) =>
+    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td) => td.textContent ?? ""),
+  );
+  return { header, aligns, rows };
+}
+
+function focusCellEnd(cell: HTMLElement): void {
+  cell.focus();
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  range.selectNodeContents(cell);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+/** Move focus to the same column one row up/down (Enter / Shift+Enter), among existing rows. */
+function moveCellByRow(wrap: HTMLElement, target: HTMLElement, dir: 1 | -1): void {
+  const cell = target.closest("th,td") as HTMLElement | null;
+  const row = cell?.parentElement;
+  if (!cell || !row) return;
+  const col = Array.from(row.children).indexOf(cell);
+  const rows = Array.from(wrap.querySelectorAll<HTMLElement>("tr"));
+  const next = rows[rows.indexOf(row) + dir]?.children[col] as HTMLElement | undefined;
+  if (next?.isContentEditable) focusCellEnd(next);
+}
+
 /**
- * Renders a GFM pipe table read-only via the fuzz-hardened `tableModel` (the same
- * parse/serialize the editable path uses — no duplicate parser). Clicking drops the cursor
- * into the source (swap-to-source). Reports an `estimatedHeight` so an off-screen table is
+ * Renders a GFM pipe table via the fuzz-hardened `tableModel` (the same parse/serialize for both
+ * render and edit — no duplicate parser). Reports an `estimatedHeight` so an off-screen table is
  * not under-estimated to ~0 — the same anti-jump lever as `CodeBlockWidget` (task #8).
+ *
+ * Read-only (`editable=false`): a static table; clicking drops the cursor into the source
+ * (swap-to-source). Used for ambiguous/overflow tables and read-only editors.
+ *
+ * Editable (`editable=true`, Level B): every cell is `contentEditable`; the cursor lives in the
+ * cell and the table never swaps to source. On input the WHOLE table is read from the DOM,
+ * re-serialized through `serializeTable` (byte fidelity locked by tableModel's fuzz suite) and the
+ * table's source range — found at runtime via `posAtDOM` + the syntax tree — is replaced in one
+ * `input.type` transaction. `eq` is structure-only, so a keystroke yields an equal widget → CM6
+ * keeps the DOM → the contenteditable caret + IME composition survive. A composition gate defers
+ * the rewrite until the IME ends.
+ *
+ * ★ The interaction layer (contenteditable inside a CM6 block widget, IME, focus across rebuilds)
+ * MUST be verified on the real WKWebView — the headless suite cannot exercise it. Byte fidelity of
+ * the serialize path is already locked by tableModel.test.ts.
  */
 export class TableWidget extends WidgetType {
   private readonly model: TableModel | null;
@@ -428,16 +498,24 @@ export class TableWidget extends WidgetType {
     readonly source: string,
     readonly from: number,
     readonly lineHeightPx: number,
+    readonly editable: boolean,
   ) {
     super();
     this.model = parseTableModel(source);
   }
   eq(other: TableWidget) {
-    return (
-      other.source === this.source &&
-      other.from === this.from &&
-      other.lineHeightPx === this.lineHeightPx
-    );
+    if (
+      other.editable !== this.editable ||
+      other.from !== this.from ||
+      other.lineHeightPx !== this.lineHeightPx
+    ) {
+      return false;
+    }
+    // Editable: structure-only so a content keystroke reuses the DOM (the edited text lives in the
+    // contenteditable cells, not in this.source). Read-only: compare source so content re-renders.
+    return this.editable
+      ? tableStructureKey(other.model) === tableStructureKey(this.model)
+      : other.source === this.source;
   }
   /**
    * One rendered row ≈ one editor line (0.93em text + 0.35em×2 cell padding ≈ the default
@@ -450,6 +528,16 @@ export class TableWidget extends WidgetType {
       : this.source.split("\n").filter((l) => l.trim().length > 0).length;
     return rowCount * this.lineHeightPx + this.lineHeightPx;
   }
+  private makeCell(tag: "th" | "td", text: string, align: TableAlign): HTMLElement {
+    const cell = document.createElement(tag);
+    cell.textContent = text;
+    if (align) cell.style.textAlign = align;
+    if (this.editable) {
+      cell.contentEditable = "true";
+      cell.spellcheck = false;
+    }
+    return cell;
+  }
   toDOM(view: EditorView) {
     const wrap = document.createElement("div");
     wrap.className = "cm-md-table-wrap";
@@ -458,44 +546,98 @@ export class TableWidget extends WidgetType {
       wrap.textContent = this.source;
       return wrap;
     }
+    // Mark the widget atomic so CM6 does not manage its content; editable cells are nested
+    // contenteditable=true islands inside (CM6 ignores mutations within widget DOM).
+    wrap.setAttribute("contenteditable", "false");
+    const aligns = model.aligns;
     const table = document.createElement("table");
     table.className = "cm-md-table";
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
-    model.header.forEach((cell, i) => {
-      const th = document.createElement("th");
-      th.textContent = cell;
-      const a = model.aligns[i];
-      if (a) th.style.textAlign = a;
-      headRow.appendChild(th);
-    });
+    model.header.forEach((cell, i) =>
+      headRow.appendChild(this.makeCell("th", cell, aligns[i] ?? null)),
+    );
     thead.appendChild(headRow);
     table.appendChild(thead);
     const tbody = document.createElement("tbody");
     model.rows.forEach((row) => {
       const tr = document.createElement("tr");
-      model.header.forEach((_, i) => {
-        const td = document.createElement("td");
-        td.textContent = row[i] ?? "";
-        const a = model.aligns[i];
-        if (a) td.style.textAlign = a;
-        tr.appendChild(td);
-      });
+      model.header.forEach((_, i) =>
+        tr.appendChild(this.makeCell("td", row[i] ?? "", aligns[i] ?? null)),
+      );
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
     wrap.appendChild(table);
-    wrap.addEventListener("mousedown", (event) => {
-      event.preventDefault();
-      // No scrollIntoView (see CodeBlockWidget): the table is already on-screen; the
-      // scroll-anchor extension keeps the click point stable.
-      view.dispatch({ selection: { anchor: this.from } });
-      view.focus();
-    });
+
+    if (!this.editable) {
+      wrap.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        // No scrollIntoView (see CodeBlockWidget): the table is already on-screen; the
+        // scroll-anchor guard keeps the click point stable.
+        view.dispatch({ selection: { anchor: this.from } });
+        view.focus();
+      });
+      return wrap;
+    }
+    this.wireEditing(view, wrap, aligns);
     return wrap;
   }
+  /** Attach the Level B edit handlers (delegated on the wrap; input/composition bubble). */
+  private wireEditing(view: EditorView, wrap: HTMLElement, aligns: TableAlign[]): void {
+    let composing = false;
+    const commit = () => {
+      const next = serializeTable(tableModelFromDOM(wrap, aligns));
+      const range = tableRangeAt(view, view.posAtDOM(wrap)) ?? {
+        from: this.from,
+        to: this.from + this.source.length,
+      };
+      // No-op guard: skip the dispatch (and its undo entry) when nothing changed.
+      if (view.state.doc.sliceString(range.from, range.to) === next) return;
+      // userEvent input.type → merges consecutive keystrokes into one undo step and marks the
+      // note dirty. NOT externalSync (this is a real edit). Range is replaced wholesale, so the
+      // serialize path's byte-fidelity (fuzz-locked) is what guarantees no corruption.
+      view.dispatch({
+        changes: { from: range.from, to: range.to, insert: next },
+        userEvent: "input.type",
+      });
+    };
+    wrap.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    wrap.addEventListener("compositionend", () => {
+      composing = false;
+      commit();
+    });
+    wrap.addEventListener("input", () => {
+      // Defer while an IME composition is active — committing mid-compose would rebuild and break
+      // the candidate window / drop CJK. compositionend commits once.
+      if (composing) return;
+      commit();
+    });
+    wrap.addEventListener("keydown", (event) => {
+      const target = event.target as HTMLElement;
+      if (event.key === "Tab") {
+        // Move between existing cells (linear). Row/column add is a follow-up (B2).
+        event.preventDefault();
+        const cells = Array.from(
+          wrap.querySelectorAll<HTMLElement>(
+            'th[contenteditable="true"], td[contenteditable="true"]',
+          ),
+        );
+        const next = cells[cells.indexOf(target) + (event.shiftKey ? -1 : 1)];
+        if (next) focusCellEnd(next);
+      } else if (event.key === "Enter") {
+        // Cells are single-line: block the newline; Enter / Shift+Enter move down / up a row.
+        event.preventDefault();
+        moveCellByRow(wrap, target, event.shiftKey ? -1 : 1);
+      }
+    });
+  }
   ignoreEvent() {
-    return false;
+    // Editable: let native contenteditable handle clicks/keys inside the widget. Read-only: false
+    // so the mousedown handler can swap to source.
+    return this.editable;
   }
 }
 

@@ -20,6 +20,7 @@ import {
   ImageWidget,
   TableWidget,
 } from "./widgets";
+import { isEditableTable, parseTableModel } from "./tableModel";
 import { codeLangLoaded } from "./codeHighlight";
 
 export interface LivePreviewOptions {
@@ -41,6 +42,8 @@ export interface LivePreviewOptions {
   renderHtml?: boolean;
   /** Editor default line height (px), so the table widget can estimate its off-screen height. */
   editorLineHeight?: number;
+  /** When true, tables render read-only (no contenteditable cells) — mirrors the editor's readOnly. */
+  readOnly?: boolean;
 }
 
 /**
@@ -411,11 +414,27 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
         if (name === "Table") {
           const lineFrom = doc.lineAt(from).from;
           const lineTo = doc.lineAt(to).to;
-          if (!isActive(lineFrom, lineTo)) {
-            const source = doc.sliceString(lineFrom, lineTo);
+          const source = doc.sliceString(lineFrom, lineTo);
+          const lh = options.editorLineHeight ?? 24;
+          const model = parseTableModel(source);
+          // Level B: an unambiguous table in an editable editor renders as an *editable* widget and
+          // NEVER swaps to source (the cursor lives in the contenteditable cells). Ambiguous /
+          // overflow tables (isEditableTable=false) or a read-only editor fall back to the
+          // read-only swap-to-source render.
+          const editable = model != null && isEditableTable(model) && !options.readOnly;
+          if (editable) {
             decorations.push(
               Decoration.replace({
-                widget: new TableWidget(source, lineFrom, options.editorLineHeight ?? 24),
+                widget: new TableWidget(source, lineFrom, lh, true),
+                block: true,
+              }).range(lineFrom, lineTo),
+            );
+            return false;
+          }
+          if (!isActive(lineFrom, lineTo)) {
+            decorations.push(
+              Decoration.replace({
+                widget: new TableWidget(source, lineFrom, lh, false),
                 block: true,
               }).range(lineFrom, lineTo),
             );

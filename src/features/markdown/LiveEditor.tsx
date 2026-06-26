@@ -235,6 +235,8 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
   codeWrapRef.current = codeWrap;
   const renderHtmlRef = useRef(renderHtml);
   renderHtmlRef.current = renderHtml;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const fullRenderMaxLinesRef = useRef(fullRenderMaxLines);
   fullRenderMaxLinesRef.current = fullRenderMaxLines;
   const onSlowRenderRef = useRef(onSlowRender);
@@ -270,6 +272,8 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       // first mount (view not yet constructed) → widget falls back to a constant; applyCodeMetrics
       // reconfigures with the real value on the first post-mount frame.
       editorLineHeight: viewRef.current?.defaultLineHeight,
+      // Gates editable-table cells off when the editor is read-only.
+      readOnly: readOnlyRef.current,
       // Freeze decoration rebuilds while an IME composition is in progress (see livePreview).
       isComposing: () => viewRef.current?.composing ?? false,
     });
@@ -552,7 +556,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     });
     // makePreviewExtension reads the latest values via refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolveImageSrc, showCodeLineNumbers, activeHighlight, codeWrap, renderHtml]);
+  }, [resolveImageSrc, showCodeLineNumbers, activeHighlight, codeWrap, renderHtml, readOnly]);
 
   // React to read-only changes.
   useEffect(() => {
