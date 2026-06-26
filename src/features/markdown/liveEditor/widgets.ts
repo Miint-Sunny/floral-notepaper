@@ -419,7 +419,7 @@ export class ImageWidget extends WidgetType {
 
 /** The source range of the Table node covering `pos`, computed at runtime (cell edits shift the
  *  cached offset). Walks the syntax tree up to the Table node, then snaps to full lines. */
-function tableRangeAt(view: EditorView, pos: number): { from: number; to: number } | null {
+export function tableRangeAt(view: EditorView, pos: number): { from: number; to: number } | null {
   let node: SyntaxNode | null = syntaxTree(view.state).resolveInner(pos, 1);
   while (node && node.name !== "Table") node = node.parent;
   if (!node) return null;
@@ -442,7 +442,7 @@ function tableModelFromDOM(wrap: HTMLElement, aligns: TableAlign[]): TableModel 
   return { header, aligns, rows };
 }
 
-function focusCellEnd(cell: HTMLElement): void {
+export function focusCellEnd(cell: HTMLElement): void {
   cell.focus();
   const sel = window.getSelection();
   if (!sel) return;
@@ -471,7 +471,7 @@ function moveCellByRow(wrap: HTMLElement, target: HTMLElement, dir: 1 | -1): boo
 
 /** Find the (possibly just-rebuilt) editable table wrap whose source position matches `pos`, so
  *  focus can be restored after a structure change (add row) rebuilds the widget DOM. */
-function findTableWrap(view: EditorView, pos: number): HTMLElement | null {
+export function findTableWrap(view: EditorView, pos: number): HTMLElement | null {
   let best: HTMLElement | null = null;
   let bestDelta = Infinity;
   for (const w of view.contentDOM.querySelectorAll<HTMLElement>(".cm-md-table-wrap")) {
@@ -548,13 +548,18 @@ export class TableWidget extends WidgetType {
       return false; // structure changed → let CM6 rebuild
     }
     const active = document.activeElement;
-    const sync = (cell: HTMLElement | undefined, text: string) => {
-      if (cell && cell !== active && cell.textContent !== text) cell.textContent = text;
+    const sync = (cell: HTMLElement | undefined, text: string, col: number) => {
+      if (!cell) return;
+      // Alignment can change without a structure change (the "set column align" command edits the
+      // separator row only) → reconcile textAlign too, else the menu action wouldn't show.
+      const align = model.aligns[col];
+      cell.style.textAlign = align ?? "";
+      if (cell !== active && cell.textContent !== text) cell.textContent = text;
     };
-    model.header.forEach((text, i) => sync(headerCells[i], text));
+    model.header.forEach((text, c) => sync(headerCells[c], text, c));
     bodyRows.forEach((tr, r) => {
       const tds = tr.querySelectorAll<HTMLElement>("td");
-      model.header.forEach((_, c) => sync(tds[c], model.rows[r]?.[c] ?? ""));
+      model.header.forEach((_, c) => sync(tds[c], model.rows[r]?.[c] ?? "", c));
     });
     return true;
   }

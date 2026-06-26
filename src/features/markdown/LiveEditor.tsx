@@ -33,6 +33,12 @@ const codeFoldingExtension = codeFolding({
 import { liveEditorTheme, liveHighlighting } from "./liveEditor/theme";
 import { livePreview, rebuildLivePreviewEffect } from "./liveEditor/livePreview";
 import type { CodeMetrics } from "./liveEditor/widgets";
+import {
+  getTableCellContext,
+  insertTableAtCursor,
+  runTableCommand,
+  type TableCommand,
+} from "./liveEditor/tableCommands";
 import { getImageFiles } from "../images/useImagePaste";
 
 export interface LiveEditorProps {
@@ -458,10 +464,28 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
         viewRef.current?.dispatch({ effects: rebuildLivePreviewEffect.of(null) });
       });
     };
+    // Right-click table menu (in the global ContextMenu, which has no CM6 access) fires these
+    // CustomEvents on the cell / editor; here — where we own the view — resolve + run the command.
+    const onTableCommand = (event: Event) => {
+      const command = (event as CustomEvent<{ command: TableCommand }>).detail?.command;
+      if (!command) return;
+      const ctx = getTableCellContext(event.target as HTMLElement);
+      if (ctx) runTableCommand(ctx, command);
+    };
+    const onInsertTable = (event: Event) => {
+      const v = viewRef.current;
+      if (!v) return;
+      const detail = (event as CustomEvent<{ x: number; y: number }>).detail;
+      const pos = detail ? (v.posAtCoords({ x: detail.x, y: detail.y }) ?? undefined) : undefined;
+      insertTableAtCursor(v, pos);
+    };
+
     view.contentDOM.addEventListener("mousedown", armSuppress, true);
     view.scrollDOM.addEventListener("keydown", endGuard, true);
     view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
     view.contentDOM.addEventListener("compositionend", onCompositionEnd, true);
+    view.contentDOM.addEventListener("live-table-command", onTableCommand);
+    view.contentDOM.addEventListener("live-insert-table", onInsertTable);
 
     // Measure code geometry once the view has laid out, then keep it current on resize
     // (window resize, sidebar/outline toggle, split-pane drag all change the wrap width).
@@ -484,6 +508,8 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       view.scrollDOM.removeEventListener("keydown", endGuard, true);
       view.scrollDOM.removeEventListener("scroll", onScroll);
       view.contentDOM.removeEventListener("compositionend", onCompositionEnd, true);
+      view.contentDOM.removeEventListener("live-table-command", onTableCommand);
+      view.contentDOM.removeEventListener("live-insert-table", onInsertTable);
       window.clearTimeout(clearTimer);
       if (pinRaf) cancelAnimationFrame(pinRaf);
       armSuppressRef.current = null;

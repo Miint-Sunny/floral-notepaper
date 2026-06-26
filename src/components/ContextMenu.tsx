@@ -12,10 +12,35 @@ interface MenuState {
   y: number;
   hasSelection: boolean;
   type: "edit" | "tile";
+  /** Right-click landed inside an editable live-mode table cell → show the table menu. */
+  inTable?: boolean;
+  /** Right-click landed in the live editor (not a table) → offer "insert table". */
+  inLiveEditor?: boolean;
 }
 
 const textareaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
 const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+
+const TABLE_CELL_SELECTOR =
+  '.cm-md-table-wrap th[contenteditable="true"], .cm-md-table-wrap td[contenteditable="true"]';
+
+/**
+ * Pure-DOM detection of an editable table cell (no CodeMirror import — the ContextMenu is in the
+ * eager bundle and must not pull in the lazy editor chunk). The actual table edit is run by the
+ * LiveEditor via a CustomEvent; here we only need the cell + its coordinates for menu state.
+ */
+function findTableCell(
+  target: HTMLElement,
+): { cell: HTMLElement; bodyRow: number; col: number; cols: number } | null {
+  const cell = target.closest<HTMLElement>(TABLE_CELL_SELECTOR);
+  const row = cell?.parentElement;
+  if (!cell || !row) return null;
+  const col = Array.from(row.children).indexOf(cell);
+  const isHeader = cell.tagName === "TH";
+  const bodyRow = isHeader ? -1 : Array.from(row.parentElement?.children ?? []).indexOf(row);
+  const cols = cell.closest(".cm-md-table-wrap")?.querySelectorAll("thead th").length ?? 0;
+  return { cell, bodyRow, col, cols };
+}
 
 export function ContextMenuProvider({ children }: { children: React.ReactNode }) {
   const { t } = useTranslation();
@@ -25,6 +50,11 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
   const editableTargetRef = useRef<HTMLInputElement | HTMLTextAreaElement | HTMLElement | null>(
     null,
   );
+  // Table right-click context (resolved purely via DOM; commands run via CustomEvent → LiveEditor).
+  const tableCellRef = useRef<HTMLElement | null>(null);
+  const tableInfoRef = useRef<{ bodyRow: number; col: number; cols: number } | null>(null);
+  const liveTargetRef = useRef<HTMLElement | null>(null);
+  const clickPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const tileCtrlCloseRef = useRef(true);
   const tileContextMenuItems = useMemo(() => getTileContextMenuItems(t), [t]);
 
@@ -65,10 +95,13 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
         selection = target.value.slice(target.selectionStart ?? 0, target.selectionEnd ?? 0);
       }
 
+      const tableCell = isEditable ? findTableCell(target) : null;
+      const liveEditor = isEditable ? target.closest<HTMLElement>(".cm-editor") : null;
+
       let x = event.clientX;
       let y = event.clientY;
       const menuWidth = 160;
-      const menuHeight = tileTarget ? 150 : 170;
+      const menuHeight = tileTarget ? 150 : tableCell ? 360 : liveEditor ? 200 : 170;
       if (x + menuWidth > window.innerWidth) x = window.innerWidth - menuWidth - 4;
       if (y + menuHeight > window.innerHeight) y = window.innerHeight - menuHeight - 4;
 
@@ -85,8 +118,21 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       }
 
       editableTargetRef.current = target;
+      tableCellRef.current = tableCell?.cell ?? null;
+      tableInfoRef.current = tableCell
+        ? { bodyRow: tableCell.bodyRow, col: tableCell.col, cols: tableCell.cols }
+        : null;
+      liveTargetRef.current = liveEditor ? target : null;
+      clickPosRef.current = { x: event.clientX, y: event.clientY };
       setMenuClosing(false);
-      setMenu({ x, y, hasSelection: selection.length > 0, type: "edit" });
+      setMenu({
+        x,
+        y,
+        hasSelection: selection.length > 0,
+        type: "edit",
+        inTable: !!tableCell,
+        inLiveEditor: !!liveEditor && !tableCell,
+      });
     }
 
     function handleClick() {
@@ -172,46 +218,121 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
     dismissMenu();
   };
 
-  const items = useMemo(
-    () =>
-      menu
-        ? menu.type === "tile"
-          ? tileContextMenuItems.map((item) => ({
-              ...item,
-              shortcut: "",
-              action: () => runSurfaceAction(item.action),
-              disabled: false,
-            }))
-          : [
-              {
-                label: t("contextMenu.edit.cut", { defaultValue: "剪切" }),
-                shortcut: "Ctrl+X",
-                action: () => runCommand("cut"),
-                disabled: !menu.hasSelection,
-              },
-              {
-                label: t("contextMenu.edit.copy", { defaultValue: "复制" }),
-                shortcut: "Ctrl+C",
-                action: () => runCommand("copy"),
-                disabled: !menu.hasSelection,
-              },
-              {
-                label: t("contextMenu.edit.paste", { defaultValue: "粘贴" }),
-                shortcut: "Ctrl+V",
-                action: () => runCommand("paste"),
-                disabled: false,
-              },
-              { separator: true as const },
-              {
-                label: t("contextMenu.edit.selectAll", { defaultValue: "全选" }),
-                shortcut: "Ctrl+A",
-                action: () => runCommand("selectAll"),
-                disabled: false,
-              },
-            ]
-        : [],
-    [menu, runCommand, t, tileContextMenuItems],
-  );
+  const fireTableCommand = (command: string) => {
+    tableCellRef.current?.dispatchEvent(
+      new CustomEvent("live-table-command", { detail: { command }, bubbles: true }),
+    );
+    dismissMenu();
+  };
+  const fireInsertTable = () => {
+    liveTargetRef.current?.dispatchEvent(
+      new CustomEvent("live-insert-table", { detail: clickPosRef.current, bubbles: true }),
+    );
+    dismissMenu();
+  };
+
+  const items = useMemo(() => {
+    if (!menu) return [];
+    if (menu.type === "tile") {
+      return tileContextMenuItems.map((item) => ({
+        label: item.label,
+        shortcut: "",
+        action: () => runSurfaceAction(item.action),
+        disabled: false,
+      }));
+    }
+    const cut = {
+      label: t("contextMenu.edit.cut", { defaultValue: "剪切" }),
+      shortcut: "Ctrl+X",
+      action: () => runCommand("cut"),
+      disabled: !menu.hasSelection,
+    };
+    const copy = {
+      label: t("contextMenu.edit.copy", { defaultValue: "复制" }),
+      shortcut: "Ctrl+C",
+      action: () => runCommand("copy"),
+      disabled: !menu.hasSelection,
+    };
+    const paste = {
+      label: t("contextMenu.edit.paste", { defaultValue: "粘贴" }),
+      shortcut: "Ctrl+V",
+      action: () => runCommand("paste"),
+      disabled: false,
+    };
+    const selectAll = {
+      label: t("contextMenu.edit.selectAll", { defaultValue: "全选" }),
+      shortcut: "Ctrl+A",
+      action: () => runCommand("selectAll"),
+      disabled: false,
+    };
+    const sep = { separator: true as const };
+
+    if (menu.inTable) {
+      const info = tableInfoRef.current;
+      const ti = (label: string, command: string, disabled = false, danger = false) => ({
+        label,
+        shortcut: "",
+        action: () => fireTableCommand(command),
+        disabled,
+        ...(danger ? { tone: "danger" as const } : {}),
+      });
+      return [
+        copy,
+        paste,
+        sep,
+        ti(
+          t("contextMenu.table.insertRowAbove", { defaultValue: "在上方插入行" }),
+          "insertRowAbove",
+        ),
+        ti(
+          t("contextMenu.table.insertRowBelow", { defaultValue: "在下方插入行" }),
+          "insertRowBelow",
+        ),
+        ti(t("contextMenu.table.insertColLeft", { defaultValue: "在左侧插入列" }), "insertColLeft"),
+        ti(
+          t("contextMenu.table.insertColRight", { defaultValue: "在右侧插入列" }),
+          "insertColRight",
+        ),
+        sep,
+        ti(
+          t("contextMenu.table.deleteRow", { defaultValue: "删除本行" }),
+          "deleteRow",
+          (info?.bodyRow ?? -1) < 0,
+        ),
+        ti(
+          t("contextMenu.table.deleteCol", { defaultValue: "删除本列" }),
+          "deleteColumn",
+          (info?.cols ?? 0) <= 1,
+        ),
+        sep,
+        ti(t("contextMenu.table.alignLeft", { defaultValue: "左对齐" }), "alignLeft"),
+        ti(t("contextMenu.table.alignCenter", { defaultValue: "居中" }), "alignCenter"),
+        ti(t("contextMenu.table.alignRight", { defaultValue: "右对齐" }), "alignRight"),
+        sep,
+        ti(
+          t("contextMenu.table.deleteTable", { defaultValue: "删除表格" }),
+          "deleteTable",
+          false,
+          true,
+        ),
+      ];
+    }
+
+    const base: Array<
+      | { separator: true }
+      | { label: string; shortcut: string; action: () => void | Promise<void>; disabled: boolean }
+    > = [cut, copy, paste, sep, selectAll];
+    if (menu.inLiveEditor) {
+      base.push(sep, {
+        label: t("contextMenu.edit.insertTable", { defaultValue: "插入表格" }),
+        shortcut: "",
+        action: fireInsertTable,
+        disabled: false,
+      });
+    }
+    return base;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menu, runCommand, dismissMenu, t, tileContextMenuItems]);
 
   return (
     <>
