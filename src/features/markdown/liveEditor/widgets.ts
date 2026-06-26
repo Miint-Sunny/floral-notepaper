@@ -461,15 +461,39 @@ function focusCellEnd(cell: HTMLElement): void {
   sel.addRange(range);
 }
 
-/** Move focus to the same column one row up/down (Enter / Shift+Enter), among existing rows. */
-function moveCellByRow(wrap: HTMLElement, target: HTMLElement, dir: 1 | -1): void {
+/** Move focus to the same column one row up/down (Enter / Shift+Enter). Returns whether it moved
+ *  (false at the last row → the caller appends a new row). */
+function moveCellByRow(wrap: HTMLElement, target: HTMLElement, dir: 1 | -1): boolean {
   const cell = target.closest("th,td") as HTMLElement | null;
   const row = cell?.parentElement;
-  if (!cell || !row) return;
+  if (!cell || !row) return false;
   const col = Array.from(row.children).indexOf(cell);
   const rows = Array.from(wrap.querySelectorAll<HTMLElement>("tr"));
   const next = rows[rows.indexOf(row) + dir]?.children[col] as HTMLElement | undefined;
-  if (next?.isContentEditable) focusCellEnd(next);
+  if (next?.isContentEditable) {
+    focusCellEnd(next);
+    return true;
+  }
+  return false;
+}
+
+/** Find the (possibly just-rebuilt) editable table wrap whose source position matches `pos`, so
+ *  focus can be restored after a structure change (add row) rebuilds the widget DOM. */
+function findTableWrap(view: EditorView, pos: number): HTMLElement | null {
+  let best: HTMLElement | null = null;
+  let bestDelta = Infinity;
+  for (const w of view.contentDOM.querySelectorAll<HTMLElement>(".cm-md-table-wrap")) {
+    try {
+      const delta = Math.abs(view.posAtDOM(w) - pos);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        best = w;
+      }
+    } catch {
+      // posAtDOM can throw for a node detached mid-update — skip it.
+    }
+  }
+  return best;
 }
 
 /**
@@ -615,22 +639,63 @@ export class TableWidget extends WidgetType {
       if (composing) return;
       commit();
     });
+    // Append an empty row (Tab past the last cell / Enter on the last row). Adding a row changes the
+    // structure → eq returns false → CM6 rebuilds the widget DOM → contenteditable focus is lost, so
+    // we re-find the rebuilt wrap (same source position) and focus the new row's cell. The sync
+    // attempt usually wins (CM6 updates the DOM during dispatch); the double-rAF is a fallback.
+    const appendRow = (focusCol: number) => {
+      const model = tableModelFromDOM(wrap, aligns);
+      model.rows.push(model.header.map(() => ""));
+      const next = serializeTable(model);
+      const range = tableRangeAt(view, view.posAtDOM(wrap)) ?? {
+        from: this.from,
+        to: this.from + this.source.length,
+      };
+      const tableFrom = range.from;
+      view.dispatch({
+        changes: { from: range.from, to: range.to, insert: next },
+        userEvent: "input",
+      });
+      const focusNewRow = (): boolean => {
+        const cells = findTableWrap(view, tableFrom)?.querySelectorAll<HTMLElement>(
+          "tbody tr:last-child td",
+        );
+        const cell = cells?.[focusCol] ?? cells?.[0];
+        if (cell) {
+          focusCellEnd(cell);
+          return true;
+        }
+        return false;
+      };
+      if (!focusNewRow()) requestAnimationFrame(() => requestAnimationFrame(focusNewRow));
+    };
     wrap.addEventListener("keydown", (event) => {
       const target = event.target as HTMLElement;
       if (event.key === "Tab") {
-        // Move between existing cells (linear). Row/column add is a follow-up (B2).
         event.preventDefault();
         const cells = Array.from(
           wrap.querySelectorAll<HTMLElement>(
             'th[contenteditable="true"], td[contenteditable="true"]',
           ),
         );
-        const next = cells[cells.indexOf(target) + (event.shiftKey ? -1 : 1)];
+        const idx = cells.indexOf(target);
+        const next = cells[idx + (event.shiftKey ? -1 : 1)];
         if (next) focusCellEnd(next);
+        // Tab past the very last cell → grow the table by one row (Typora / spreadsheet feel).
+        else if (!event.shiftKey && idx === cells.length - 1) appendRow(0);
       } else if (event.key === "Enter") {
-        // Cells are single-line: block the newline; Enter / Shift+Enter move down / up a row.
+        // Cells are single-line: block the newline. Enter moves down a row (appending one if at the
+        // bottom); Shift+Enter moves up.
         event.preventDefault();
-        moveCellByRow(wrap, target, event.shiftKey ? -1 : 1);
+        if (event.shiftKey) {
+          moveCellByRow(wrap, target, -1);
+        } else if (!moveCellByRow(wrap, target, 1)) {
+          const cell = target.closest("th,td") as HTMLElement | null;
+          const col = cell?.parentElement
+            ? Array.from(cell.parentElement.children).indexOf(cell)
+            : 0;
+          appendRow(col);
+        }
       }
     });
   }
