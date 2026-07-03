@@ -6,6 +6,9 @@ import { getConfig } from "../features/settings/api";
 import type { AppConfig } from "../features/settings/types";
 import { requestSurfaceAction } from "../features/windows/surfaceActions";
 import { getTileContextMenuItems } from "../features/windows/tileContextMenu";
+// Pure, CM6-free helper (safe in the eager bundle — does NOT pull the lazy editor chunk): the same
+// empty-table skeleton the live editor inserts, so edit mode and live mode stay identical.
+import { emptyTableSource } from "../features/markdown/liveEditor/tableModel";
 
 interface MenuState {
   x: number;
@@ -16,6 +19,8 @@ interface MenuState {
   inTable?: boolean;
   /** Right-click landed in the live editor (not a table) → offer "insert table". */
   inLiveEditor?: boolean;
+  /** Right-click landed in the main markdown <textarea> (edit mode / notepad) → offer "insert table". */
+  inMarkdownTextarea?: boolean;
 }
 
 const textareaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
@@ -97,6 +102,10 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
 
       const tableCell = isEditable ? findTableCell(target) : null;
       const liveEditor = isEditable ? target.closest<HTMLElement>(".cm-editor") : null;
+      // The main markdown editors (edit mode + notepad) tag their <textarea> with data-tab-indent;
+      // that distinguishes them from search / title / settings inputs, where "insert table" is noise.
+      const markdownTextarea =
+        target instanceof HTMLTextAreaElement && target.dataset.tabIndent === "true";
 
       let x = event.clientX;
       let y = event.clientY;
@@ -132,6 +141,7 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
         type: "edit",
         inTable: !!tableCell,
         inLiveEditor: !!liveEditor && !tableCell,
+        inMarkdownTextarea: markdownTextarea,
       });
     }
 
@@ -261,6 +271,28 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
     );
     dismissMenu();
   };
+  // Edit mode / notepad have no CM6 — insert the same empty-table skeleton straight into the
+  // <textarea> at the caret. Uses the native value setter + a bubbling input event so React's
+  // onChange (setContent + markDirty) fires, mirroring the paste path above.
+  const insertTableIntoTextarea = () => {
+    const target = editableTargetRef.current;
+    if (!(target instanceof HTMLTextAreaElement)) return;
+    const value = target.value;
+    const start = target.selectionStart ?? value.length;
+    const end = target.selectionEnd ?? start;
+    const before = value.slice(0, start);
+    // The table must start on its own line; add a leading newline unless we're already at line start.
+    const lead = before.length > 0 && !before.endsWith("\n") ? "\n" : "";
+    const table = emptyTableSource();
+    const inserted = lead + table + "\n";
+    target.focus();
+    textareaSetter?.call(target, before + inserted + value.slice(end));
+    // Drop the caret inside the first (empty) header cell, just past its "| " prefix.
+    const caret = start + lead.length + 2;
+    target.selectionStart = target.selectionEnd = caret;
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+    dismissMenu();
+  };
 
   const items = useMemo(() => {
     if (!menu) return [];
@@ -353,11 +385,11 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       | { separator: true }
       | { label: string; shortcut: string; action: () => void | Promise<void>; disabled: boolean }
     > = [cut, copy, paste, sep, selectAll];
-    if (menu.inLiveEditor) {
+    if (menu.inLiveEditor || menu.inMarkdownTextarea) {
       base.push(sep, {
         label: t("contextMenu.edit.insertTable", { defaultValue: "插入表格" }),
         shortcut: "",
-        action: fireInsertTable,
+        action: menu.inLiveEditor ? fireInsertTable : insertTableIntoTextarea,
         disabled: false,
       });
     }
