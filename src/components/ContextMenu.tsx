@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -152,6 +152,30 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, []);
+
+  // The open position (above) is clamped with a hardcoded height ESTIMATE, which undershoots the
+  // tallest menu (the table menu) → its bottom items fall off-screen near the window's bottom edge.
+  // After the real DOM exists, measure it and re-clamp within the viewport (bottom first, then top,
+  // so a menu taller than the window shows its top rather than its bottom). Runs in a layout effect
+  // → corrected before paint, no flicker. Idempotent: once it fits, x/y stop changing.
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const margin = 4;
+    let { x, y } = menu;
+    if (rect.height > 0) {
+      if (y + rect.height > window.innerHeight - margin)
+        y = window.innerHeight - rect.height - margin;
+      if (y < margin) y = margin;
+    }
+    if (rect.width > 0) {
+      if (x + rect.width > window.innerWidth - margin) x = window.innerWidth - rect.width - margin;
+      if (x < margin) x = margin;
+    }
+    if (x !== menu.x || y !== menu.y) setMenu((prev) => (prev ? { ...prev, x, y } : prev));
+  }, [menu]);
 
   useEffect(() => {
     if (!menuClosing || !menu) return;

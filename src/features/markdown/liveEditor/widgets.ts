@@ -1,4 +1,5 @@
 import { EditorView, type Rect, WidgetType } from "@codemirror/view";
+import { redo, undo } from "@codemirror/commands";
 import { foldEffect, foldedRanges, syntaxTree, unfoldEffect } from "@codemirror/language";
 import type { SyntaxNode } from "@lezer/common";
 import {
@@ -472,6 +473,59 @@ function moveCellByRow(wrap: HTMLElement, target: HTMLElement, dir: 1 | -1): boo
   return false;
 }
 
+/** Move the cursor OUT of the table, below it (Enter at the last row / ArrowDown past it). Aligns
+ *  with Word: `ensureBlank` (Enter) always drops a fresh empty paragraph after the table and lands
+ *  there; without it (ArrowDown) the cursor just moves to whatever line already follows, and only
+ *  makes one when the table is the last block (nowhere to go otherwise). */
+function exitTableBelow(view: EditorView, wrap: HTMLElement, ensureBlank: boolean): void {
+  const range = tableRangeAt(view, view.posAtDOM(wrap));
+  if (!range) return;
+  const doc = view.state.doc;
+  const after = range.to; // end of the last table line, before its trailing newline
+  if (!ensureBlank) {
+    // Arrow navigation must never mutate the document: move onto the line already below, or — when
+    // the table is the last block, so there is nowhere to go — stay put. (Enter is the key that
+    // *creates* a line and exits; arrows only navigate.)
+    if (after < doc.length) {
+      view.dispatch({ selection: { anchor: doc.lineAt(after + 1).from } });
+      view.focus();
+    }
+    return;
+  }
+  view.dispatch({
+    changes: { from: after, insert: "\n" },
+    selection: { anchor: after + 1 },
+    userEvent: "input",
+  });
+  view.focus();
+}
+
+/** Move the cursor OUT of the table, above it (Shift+Enter at the header / ArrowUp past it). Mirror
+ *  of `exitTableBelow`; `ensureBlank` inserts a paragraph before the table (the only way to add text
+ *  above a table that sits at the very top of the document). */
+function exitTableAbove(view: EditorView, wrap: HTMLElement, ensureBlank: boolean): void {
+  const range = tableRangeAt(view, view.posAtDOM(wrap));
+  if (!range) return;
+  const doc = view.state.doc;
+  const before = range.from; // start of the first table line
+  if (!ensureBlank) {
+    // Arrow navigation must never mutate the document: move onto the line already above, or — when
+    // the table is pinned to the top (offset 0), stay put. (Shift+Enter is the key that *creates* a
+    // line above and exits; arrows only navigate.)
+    if (before > 0) {
+      view.dispatch({ selection: { anchor: doc.lineAt(before - 1).to } });
+      view.focus();
+    }
+    return;
+  }
+  view.dispatch({
+    changes: { from: before, insert: "\n" },
+    selection: { anchor: before },
+    userEvent: "input",
+  });
+  view.focus();
+}
+
 /** Find the (possibly just-rebuilt) editable table wrap whose source position matches `pos`, so
  *  focus can be restored after a structure change (add row) rebuilds the widget DOM. */
 export function findTableWrap(view: EditorView, pos: number): HTMLElement | null {
@@ -489,6 +543,35 @@ export function findTableWrap(view: EditorView, pos: number): HTMLElement | null
     }
   }
   return best;
+}
+
+/** Re-focus the cell at (row, col) — row < 0 = header — after a structure change rebuilds the widget
+ *  DOM. Used by the right-click structure commands (tableCommands) AND the in-cell undo/redo route:
+ *  an undo/redo that crosses a row/column-count change makes updateDOM bail → CM6 rebuilds the
+ *  widget and destroys the focused cell, so the caret must be put back. Tries synchronously, then
+ *  falls back to double-rAF once CM6 has flushed the rebuilt DOM. */
+export function restoreCellFocus(
+  view: EditorView,
+  tableFrom: number,
+  row: number,
+  col: number,
+): void {
+  const attempt = (): boolean => {
+    const w = findTableWrap(view, tableFrom);
+    if (!w) return false;
+    const cell =
+      row < 0
+        ? w.querySelectorAll<HTMLElement>("thead th")[col]
+        : w.querySelectorAll<HTMLElement>("tbody tr")[row]?.querySelectorAll<HTMLElement>("td")[
+            col
+          ];
+    if (cell) {
+      focusCellEnd(cell);
+      return true;
+    }
+    return false;
+  };
+  if (!attempt()) requestAnimationFrame(() => requestAnimationFrame(attempt));
 }
 
 /**
@@ -688,10 +771,10 @@ export class TableWidget extends WidgetType {
       if (composing) return;
       commit();
     });
-    // Tab/Enter only NAVIGATE between existing cells — they do NOT add rows. All structure changes
-    // (insert/delete row & column) go through the right-click menu, so the behaviour is consistent;
-    // an asymmetric "Tab adds a row but Enter moves" was confusing. Both still preventDefault +
-    // stopPropagation so CM6's indentWithTab / Enter-newline don't fire inside the cell.
+    // Navigation only — Tab/Enter/arrows move between cells and exit the table; they NEVER add a
+    // table row (all structure changes go through the right-click menu, so behaviour is uniform).
+    // preventDefault + stopPropagation so CM6's indentWithTab / Enter-newline / caret movement don't
+    // fire inside the cell.
     wrap.addEventListener("keydown", (event) => {
       // IME composition: a CJK candidate is confirmed with Enter (and paged with Tab). Let the IME
       // handle those — hijacking them would drop the candidate, and stopPropagation would also rob
@@ -699,6 +782,43 @@ export class TableWidget extends WidgetType {
       // WebView2 still emit during composition.
       if (event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement;
+
+      // Undo/redo: the cell is a widget island (ignoreEvent=true) so CM6's keymap never sees the
+      // keystroke and the browser's native contenteditable undo — which knows nothing of our
+      // dispatched transactions — swallows it (Cmd+Z looked dead). Route it to CM6's history.
+      // Cmd/Ctrl+Z = undo, Cmd/Ctrl+Shift+Z or Cmd/Ctrl+Y = redo.
+      const mod = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+      if (mod && (key === "z" || key === "y")) {
+        event.preventDefault();
+        event.stopPropagation();
+        // If the history step crosses a structural change (row/col count differs) updateDOM bails and
+        // CM6 rebuilds the widget, destroying the focused cell → capture its coords now and restore
+        // focus after, mirroring the menu commands' restoreCellFocus. (For a content-only step
+        // updateDOM patches in place; the restore then just re-lands on the same cell — harmless.)
+        let tableFrom = this.from;
+        try {
+          tableFrom = view.posAtDOM(wrap);
+        } catch {
+          // detached — fall back to the construction-time position
+        }
+        const cellEl = target.closest("th,td") as HTMLElement | null;
+        let row = 0;
+        let col = 0;
+        if (cellEl?.parentElement) {
+          col = Array.from(cellEl.parentElement.children).indexOf(cellEl);
+          const tbody = cellEl.parentElement.parentElement;
+          row =
+            cellEl.tagName === "TH" || !tbody
+              ? -1
+              : Array.from(tbody.children).indexOf(cellEl.parentElement);
+        }
+        const isRedo = event.shiftKey || key === "y";
+        (isRedo ? redo : undo)(view);
+        restoreCellFocus(view, tableFrom, row, col);
+        return;
+      }
+
       if (event.key === "Tab") {
         event.preventDefault();
         event.stopPropagation();
@@ -709,11 +829,27 @@ export class TableWidget extends WidgetType {
         );
         const next = cells[cells.indexOf(target) + (event.shiftKey ? -1 : 1)];
         if (next) focusCellEnd(next);
-      } else if (event.key === "Enter") {
-        // Cells are single-line: block the newline; Enter / Shift+Enter move down / up a row.
+      } else if (event.key === "ArrowUp") {
         event.preventDefault();
         event.stopPropagation();
-        moveCellByRow(wrap, target, event.shiftKey ? -1 : 1);
+        // Same-column cell above; at the header row, step the cursor out above the table.
+        if (!moveCellByRow(wrap, target, -1)) exitTableAbove(view, wrap, false);
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+        // Same-column cell below; past the last row, step the cursor out below the table.
+        if (!moveCellByRow(wrap, target, 1)) exitTableBelow(view, wrap, false);
+      } else if (event.key === "Enter") {
+        // Cells are single-line: block the newline. Enter goes down a row; at the last row it exits
+        // the table by opening a fresh paragraph below (Word-style "type after the table"). Shift+
+        // Enter is the mirror upward — the only way to add text above a table pinned to the top.
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.shiftKey) {
+          if (!moveCellByRow(wrap, target, -1)) exitTableAbove(view, wrap, true);
+        } else {
+          if (!moveCellByRow(wrap, target, 1)) exitTableBelow(view, wrap, true);
+        }
       }
     });
   }

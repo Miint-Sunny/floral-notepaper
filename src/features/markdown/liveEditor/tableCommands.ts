@@ -11,7 +11,7 @@ import {
   type TableAlign,
   type TableModel,
 } from "./tableModel";
-import { findTableWrap, focusCellEnd, tableRangeAt } from "./widgets";
+import { restoreCellFocus, tableRangeAt } from "./widgets";
 
 /**
  * Bridges the React right-click menu to an editable live-mode table. The menu (eager bundle, no CM6
@@ -91,26 +91,6 @@ function applyTransform(
     });
   }
   restoreCellFocus(view, tableFrom, focusRow, focusCol);
-}
-
-/** Focus the cell at (row, col) — row < 0 = header — after the widget (re)renders. */
-function restoreCellFocus(view: EditorView, tableFrom: number, row: number, col: number): void {
-  const focus = (): boolean => {
-    const w = findTableWrap(view, tableFrom);
-    if (!w) return false;
-    const cell =
-      row < 0
-        ? w.querySelectorAll<HTMLElement>("thead th")[col]
-        : w.querySelectorAll<HTMLElement>("tbody tr")[row]?.querySelectorAll<HTMLElement>("td")[
-            col
-          ];
-    if (cell) {
-      focusCellEnd(cell);
-      return true;
-    }
-    return false;
-  };
-  if (!focus()) requestAnimationFrame(() => requestAnimationFrame(focus));
 }
 
 export function insertRowAbove(ctx: TableCellContext): void {
