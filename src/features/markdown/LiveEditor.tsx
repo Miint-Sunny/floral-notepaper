@@ -1,5 +1,11 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
-import { Annotation, Compartment, EditorState, type TransactionSpec } from "@codemirror/state";
+import {
+  Annotation,
+  Compartment,
+  EditorState,
+  Prec,
+  type TransactionSpec,
+} from "@codemirror/state";
 import {
   EditorView,
   highlightActiveLine,
@@ -39,6 +45,7 @@ import {
   runTableCommand,
   type TableCommand,
 } from "./liveEditor/tableCommands";
+import { arrowIntoTableAbove, arrowIntoTableBelow } from "./liveEditor/tableNav";
 import { getImageFiles } from "../images/useImagePaste";
 
 export interface LiveEditorProps {
@@ -319,6 +326,15 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       state: EditorState.create({
         doc: value,
         extensions: [
+          // Higher precedence than the default cursor keymap: when the caret sits on a text line
+          // directly adjacent to a table, ArrowDown/ArrowUp step INTO the table's edge cell instead
+          // of skipping past the atomic block (Word-style seamless text↔table navigation, A1/A2).
+          Prec.high(
+            keymap.of([
+              { key: "ArrowDown", run: arrowIntoTableBelow },
+              { key: "ArrowUp", run: arrowIntoTableAbove },
+            ]),
+          ),
           keymap.of([...markdownKeymap, indentWithTab, ...defaultKeymap, ...historyKeymap]),
           history(),
           lineNumbersCompartment.current.of(showEditorLineNumbers ? lineNumbers() : []),

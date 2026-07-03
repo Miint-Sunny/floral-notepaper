@@ -446,15 +446,20 @@ function tableModelFromDOM(wrap: HTMLElement, aligns: TableAlign[]): TableModel 
   return { header, aligns, rows };
 }
 
-export function focusCellEnd(cell: HTMLElement): void {
+/** Focus a table cell and collapse the caret to its start (`atStart`) or end. */
+export function focusCellAt(cell: HTMLElement, atStart: boolean): void {
   cell.focus();
   const sel = window.getSelection();
   if (!sel) return;
   const range = document.createRange();
   range.selectNodeContents(cell);
-  range.collapse(false);
+  range.collapse(atStart);
   sel.removeAllRanges();
   sel.addRange(range);
+}
+
+export function focusCellEnd(cell: HTMLElement): void {
+  focusCellAt(cell, false);
 }
 
 /** Move focus to the same column one row up/down (Enter / Shift+Enter). Returns whether it moved
