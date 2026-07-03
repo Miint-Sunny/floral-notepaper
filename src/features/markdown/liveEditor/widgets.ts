@@ -462,6 +462,13 @@ export function focusCellEnd(cell: HTMLElement): void {
   focusCellAt(cell, false);
 }
 
+/** All contenteditable cells of a table wrap, in DOM (reading) order — the Tab / ←→ traversal order. */
+function editableCells(wrap: HTMLElement): HTMLElement[] {
+  return Array.from(
+    wrap.querySelectorAll<HTMLElement>('th[contenteditable="true"], td[contenteditable="true"]'),
+  );
+}
+
 /** Move focus to the same column one row up/down (Enter / Shift+Enter). Returns whether it moved
  *  (false at the last row → the caller appends a new row). */
 function moveCellByRow(wrap: HTMLElement, target: HTMLElement, dir: 1 | -1): boolean {
@@ -478,21 +485,74 @@ function moveCellByRow(wrap: HTMLElement, target: HTMLElement, dir: 1 | -1): boo
   return false;
 }
 
-/** Move the cursor OUT of the table, below it (Enter at the last row / ArrowDown past it). Aligns
- *  with Word: `ensureBlank` (Enter) always drops a fresh empty paragraph after the table and lands
- *  there; without it (ArrowDown) the cursor just moves to whatever line already follows, and only
- *  makes one when the table is the last block (nowhere to go otherwise). */
-function exitTableBelow(view: EditorView, wrap: HTMLElement, ensureBlank: boolean): void {
+/** Viewport x of the collapsed caret (a table cell's DOM selection), for column-preserving exits.
+ *  Null when geometry is unavailable → the caller falls back to the line's natural edge. */
+function caretClientX(): number | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const rects = range.getClientRects();
+  const rect = rects.length > 0 ? rects[0] : range.getBoundingClientRect();
+  return rect && rect.left > 0 ? rect.left : null;
+}
+
+/** The document position on `line` nearest viewport x `x` (Word-style column preservation across the
+ *  text↔table boundary). `atBottom` picks which VISUAL row of a wrapped line to land on: the last row
+ *  (exiting UP into the line above — its bottom row is the one touching the table) vs the first row
+ *  (exiting DOWN into the line below). Falls back to that same edge (line end / start) when x is null
+ *  or geometry fails. */
+function posAtLineX(
+  view: EditorView,
+  line: { from: number; to: number },
+  x: number | null,
+  atBottom: boolean,
+): number {
+  const fallback = atBottom ? line.to : line.from;
+  if (x == null) return fallback;
+  const coords = view.coordsAtPos(atBottom ? line.to : line.from);
+  if (!coords) return fallback;
+  // Sample the MIDDLE of the target visual row's height so posAtCoords can't snap onto the adjacent
+  // row at a row boundary.
+  const pos = view.posAtCoords({ x, y: (coords.top + coords.bottom) / 2 });
+  if (pos == null) return fallback;
+  return Math.max(line.from, Math.min(pos, line.to));
+}
+
+/** Whether the collapsed caret sits at the very start (`atStart`) or end of `cell`'s text — decides
+ *  when ←/→ should cross to the adjacent cell / exit the table rather than move within the text. */
+function caretAtCellEdge(cell: HTMLElement, atStart: boolean): boolean {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return false;
+  const caret = sel.getRangeAt(0);
+  if (!cell.contains(caret.startContainer)) return false;
+  const probe = document.createRange();
+  probe.selectNodeContents(cell);
+  if (atStart) probe.setEnd(caret.startContainer, caret.startOffset);
+  else probe.setStart(caret.startContainer, caret.startOffset);
+  return probe.toString().length === 0;
+}
+
+/** Move the cursor OUT of the table, below it (Enter at the last row / ArrowDown / → past the
+ *  bottom-right cell). Aligns with Word: `ensureBlank` (Enter) always drops a fresh empty paragraph
+ *  after the table and lands there; otherwise the cursor moves onto the line already below, at the
+ *  column matching `x` (↓ preserves the column; → passes null → the line start), and only makes a
+ *  line when the table is the last block (nowhere to go otherwise). */
+function exitTableBelow(
+  view: EditorView,
+  wrap: HTMLElement,
+  ensureBlank: boolean,
+  x: number | null = null,
+): void {
   const range = tableRangeAt(view, view.posAtDOM(wrap));
   if (!range) return;
   const doc = view.state.doc;
   const after = range.to; // end of the last table line, before its trailing newline
   if (!ensureBlank) {
     // Arrow navigation must never mutate the document: move onto the line already below, or — when
-    // the table is the last block, so there is nowhere to go — stay put. (Enter is the key that
-    // *creates* a line and exits; arrows only navigate.)
+    // the table is the last block, so there is nowhere to go — stay put. (Enter creates a line.)
     if (after < doc.length) {
-      view.dispatch({ selection: { anchor: doc.lineAt(after + 1).from } });
+      // Land on the line below the table — its FIRST visual row is the one adjacent to the table.
+      view.dispatch({ selection: { anchor: posAtLineX(view, doc.lineAt(after + 1), x, false) } });
       view.focus();
     }
     return;
@@ -505,20 +565,26 @@ function exitTableBelow(view: EditorView, wrap: HTMLElement, ensureBlank: boolea
   view.focus();
 }
 
-/** Move the cursor OUT of the table, above it (Shift+Enter at the header / ArrowUp past it). Mirror
- *  of `exitTableBelow`; `ensureBlank` inserts a paragraph before the table (the only way to add text
- *  above a table that sits at the very top of the document). */
-function exitTableAbove(view: EditorView, wrap: HTMLElement, ensureBlank: boolean): void {
+/** Move the cursor OUT of the table, above it (Shift+Enter at the header / ArrowUp / ← past the
+ *  top-left cell). Mirror of `exitTableBelow`; `ensureBlank` inserts a paragraph before the table.
+ *  Otherwise lands on the line already above — at the column matching `x` (↑ preserves column), or
+ *  at the line END when x is null (← naturally exits to the end of the preceding line). */
+function exitTableAbove(
+  view: EditorView,
+  wrap: HTMLElement,
+  ensureBlank: boolean,
+  x: number | null = null,
+): void {
   const range = tableRangeAt(view, view.posAtDOM(wrap));
   if (!range) return;
   const doc = view.state.doc;
   const before = range.from; // start of the first table line
   if (!ensureBlank) {
     // Arrow navigation must never mutate the document: move onto the line already above, or — when
-    // the table is pinned to the top (offset 0), stay put. (Shift+Enter is the key that *creates* a
-    // line above and exits; arrows only navigate.)
+    // the table is pinned to the top (offset 0), stay put. (Shift+Enter creates a line.)
     if (before > 0) {
-      view.dispatch({ selection: { anchor: doc.lineAt(before - 1).to } });
+      // Land on the line above the table — its LAST visual row is the one adjacent to the table.
+      view.dispatch({ selection: { anchor: posAtLineX(view, doc.lineAt(before - 1), x, true) } });
       view.focus();
     }
     return;
@@ -824,26 +890,49 @@ export class TableWidget extends WidgetType {
         return;
       }
 
+      // Alt/Cmd/Ctrl+Arrow are the OS word / line / document caret commands — never repurpose them as
+      // cell navigation (that would hijack Alt+→ word-right, Cmd+→ line-end, etc. at a cell edge).
+      const arrowMod = event.altKey || event.metaKey || event.ctrlKey;
       if (event.key === "Tab") {
         event.preventDefault();
         event.stopPropagation();
-        const cells = Array.from(
-          wrap.querySelectorAll<HTMLElement>(
-            'th[contenteditable="true"], td[contenteditable="true"]',
-          ),
-        );
+        const cells = editableCells(wrap);
         const next = cells[cells.indexOf(target) + (event.shiftKey ? -1 : 1)];
         if (next) focusCellEnd(next);
-      } else if (event.key === "ArrowUp") {
+      } else if (event.key === "ArrowUp" && !arrowMod) {
         event.preventDefault();
         event.stopPropagation();
-        // Same-column cell above; at the header row, step the cursor out above the table.
-        if (!moveCellByRow(wrap, target, -1)) exitTableAbove(view, wrap, false);
-      } else if (event.key === "ArrowDown") {
+        // Same-column cell above; at the header row, exit above the table keeping the column (x).
+        if (!moveCellByRow(wrap, target, -1)) exitTableAbove(view, wrap, false, caretClientX());
+      } else if (event.key === "ArrowDown" && !arrowMod) {
         event.preventDefault();
         event.stopPropagation();
-        // Same-column cell below; past the last row, step the cursor out below the table.
-        if (!moveCellByRow(wrap, target, 1)) exitTableBelow(view, wrap, false);
+        // Same-column cell below; past the last row, exit below the table keeping the column (x).
+        if (!moveCellByRow(wrap, target, 1)) exitTableBelow(view, wrap, false, caretClientX());
+      } else if (event.key === "ArrowRight" && !arrowMod && !event.shiftKey) {
+        // Only act at the cell's text END — mid-text, let native move the caret one char right.
+        const cell = target.closest<HTMLElement>("th,td");
+        if (cell && caretAtCellEdge(cell, false)) {
+          event.preventDefault();
+          event.stopPropagation();
+          const cells = editableCells(wrap);
+          const next = cells[cells.indexOf(cell) + 1];
+          // → into the start of the next cell; past the bottom-right cell → after the table (B3).
+          if (next) focusCellAt(next, true);
+          else exitTableBelow(view, wrap, false);
+        }
+      } else if (event.key === "ArrowLeft" && !arrowMod && !event.shiftKey) {
+        // Only act at the cell's text START — mid-text, let native move the caret one char left.
+        const cell = target.closest<HTMLElement>("th,td");
+        if (cell && caretAtCellEdge(cell, true)) {
+          event.preventDefault();
+          event.stopPropagation();
+          const cells = editableCells(wrap);
+          const prev = cells[cells.indexOf(cell) - 1];
+          // ← into the end of the previous cell; before the top-left cell → before the table (B4).
+          if (prev) focusCellAt(prev, false);
+          else exitTableAbove(view, wrap, false);
+        }
       } else if (event.key === "Enter") {
         // Cells are single-line: block the newline. Enter goes down a row; at the last row it exits
         // the table by opening a fresh paragraph below (Word-style "type after the table"). Shift+

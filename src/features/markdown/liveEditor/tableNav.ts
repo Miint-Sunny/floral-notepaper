@@ -101,3 +101,53 @@ export function arrowIntoTableBelow(view: EditorView): boolean {
 export function arrowIntoTableAbove(view: EditorView): boolean {
   return enterTable(view, "up");
 }
+
+/**
+ * Horizontal boundary crossing (Word A3/A4): → at the END of the text line directly above a table
+ * enters its first (top-left) cell; ← at the START of the text line directly below enters its last
+ * (bottom-right) cell. Exactly mirrors the widget's ←/→ corner exits (B3/B4). No wrapped-line
+ * ambiguity here — the caret is either at the logical line edge (`head === line.to/from`) or not.
+ */
+function enterTableHorizontal(view: EditorView, dir: "right" | "left"): boolean {
+  const active = view.root.activeElement as HTMLElement | null;
+  if (active?.closest(".cm-md-table-wrap")) return false;
+
+  const cur = view.state.selection.main;
+  if (!cur.empty) return false;
+
+  const doc = view.state.doc;
+  const line = doc.lineAt(cur.head);
+  // → only crosses at the line END, ← only at the line START.
+  if (dir === "right" ? cur.head !== line.to : cur.head !== line.from) return false;
+
+  const adjNo = dir === "right" ? line.number + 1 : line.number - 1;
+  if (adjNo < 1 || adjNo > doc.lines) return false;
+
+  // Probe the adjacent line START (unambiguously inside the Table node — see enterTable).
+  const range = tableRangeAt(view, doc.line(adjNo).from);
+  if (!range) return false;
+  const edgeLineNo = doc.lineAt(dir === "right" ? range.from : range.to).number;
+  if (edgeLineNo !== adjNo) return false;
+
+  const wrap = findTableWrap(view, range.from);
+  if (!wrap || !wrap.querySelector('[contenteditable="true"]')) return false;
+  const cells = wrap.querySelectorAll<HTMLElement>(
+    'th[contenteditable="true"], td[contenteditable="true"]',
+  );
+  if (cells.length === 0) return false;
+
+  if (dir === "right")
+    focusCellAt(cells[0], true); // → into the first cell, caret at start
+  else focusCellAt(cells[cells.length - 1], false); // ← into the last cell, caret at end
+  return true;
+}
+
+/** ArrowRight at the end of the text line directly above a table → enter its first cell (Word A3). */
+export function arrowRightIntoTable(view: EditorView): boolean {
+  return enterTableHorizontal(view, "right");
+}
+
+/** ArrowLeft at the start of the text line directly below a table → enter its last cell (Word A4). */
+export function arrowLeftIntoTable(view: EditorView): boolean {
+  return enterTableHorizontal(view, "left");
+}

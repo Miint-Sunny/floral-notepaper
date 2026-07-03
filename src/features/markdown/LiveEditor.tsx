@@ -45,7 +45,12 @@ import {
   runTableCommand,
   type TableCommand,
 } from "./liveEditor/tableCommands";
-import { arrowIntoTableAbove, arrowIntoTableBelow } from "./liveEditor/tableNav";
+import {
+  arrowIntoTableAbove,
+  arrowIntoTableBelow,
+  arrowLeftIntoTable,
+  arrowRightIntoTable,
+} from "./liveEditor/tableNav";
 import { getImageFiles } from "../images/useImagePaste";
 
 export interface LiveEditorProps {
@@ -327,12 +332,16 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
         doc: value,
         extensions: [
           // Higher precedence than the default cursor keymap: when the caret sits on a text line
-          // directly adjacent to a table, ArrowDown/ArrowUp step INTO the table's edge cell instead
-          // of skipping past the atomic block (Word-style seamless text↔table navigation, A1/A2).
+          // directly adjacent to a table, arrow keys step INTO the table's edge cell instead of
+          // skipping past the atomic block (Word-style seamless text↔table navigation). ↓/↑ enter
+          // the near row keeping the column (A1/A2); → at line end / ← at line start enter the
+          // first / last cell (A3/A4).
           Prec.high(
             keymap.of([
               { key: "ArrowDown", run: arrowIntoTableBelow },
               { key: "ArrowUp", run: arrowIntoTableAbove },
+              { key: "ArrowRight", run: arrowRightIntoTable },
+              { key: "ArrowLeft", run: arrowLeftIntoTable },
             ]),
           ),
           keymap.of([...markdownKeymap, indentWithTab, ...defaultKeymap, ...historyKeymap]),
