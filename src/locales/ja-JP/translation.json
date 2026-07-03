@@ -19,7 +19,20 @@
       "copy": "コピー",
       "cut": "切り取り",
       "paste": "貼り付け",
-      "selectAll": "すべて選択"
+      "selectAll": "すべて選択",
+      "insertTable": "表を挿入"
+    },
+    "table": {
+      "insertRowAbove": "上に行を挿入",
+      "insertRowBelow": "下に行を挿入",
+      "insertColLeft": "左に列を挿入",
+      "insertColRight": "右に列を挿入",
+      "deleteRow": "行を削除",
+      "deleteCol": "列を削除",
+      "alignLeft": "左揃え",
+      "alignCenter": "中央揃え",
+      "alignRight": "右揃え",
+      "deleteTable": "表を削除"
     },
     "tile": {
       "close": "ピン留めを解除",
