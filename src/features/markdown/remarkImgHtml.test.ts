@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { Html, Paragraph, Root } from "mdast";
-import remarkImgHtml from "./remarkImgHtml";
+import type { Html, Image, Paragraph, Root } from "mdast";
+import remarkImgHtml, { type RemarkImgHtmlOptions } from "./remarkImgHtml";
 
-const run = (tree: Root): Root => {
-  // Plugin<[], Root> — calling the plugin returns the tree transformer.
-  (remarkImgHtml as () => (tree: Root) => void)()(tree);
+const run = (tree: Root, options: RemarkImgHtmlOptions = { convertHtml: true }): Root => {
+  // Plugin<[options], Root> — calling the plugin returns the tree transformer.
+  (remarkImgHtml as (o: RemarkImgHtmlOptions) => (tree: Root) => void)(options)(tree);
   return tree;
 };
 
@@ -42,6 +42,30 @@ describe("remarkImgHtml", () => {
       type: "image",
       data: { hProperties: { style: "width: 240px; max-width: 100%;" } },
     });
+  });
+
+  it("pins the RAW src on hProperties so normalizeUri's percent-encoding can't double-mangle it", () => {
+    // Converted <img> with a CJK path…
+    const tree: Root = {
+      type: "root",
+      children: [html('<img src="/Users/薄荷/图 1.png">')],
+    };
+    run(tree);
+    expect((tree.children[0] as Image).data?.hProperties).toMatchObject({
+      src: "/Users/薄荷/图 1.png",
+    });
+    // …and plain markdown image nodes get the same raw-src carry (their url is normalizeUri'd too).
+    const mdImage: Image = { type: "image", url: "images/图 2.png", alt: "x", title: null };
+    const tree2: Root = { type: "root", children: [{ type: "paragraph", children: [mdImage] }] };
+    run(tree2);
+    expect(mdImage.data?.hProperties).toMatchObject({ src: "images/图 2.png" });
+  });
+
+  it("does not convert html when convertHtml is off (renderHtml ON → rehype-raw owns the tag)", () => {
+    const node = html('<img src="a.png" class="big" align="right">');
+    const tree: Root = { type: "root", children: [node] };
+    run(tree, { convertHtml: false });
+    expect(tree.children[0]).toBe(node);
   });
 
   it("leaves non-img html nodes untouched (still gated behind renderHtml)", () => {

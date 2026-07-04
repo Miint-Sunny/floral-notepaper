@@ -1,6 +1,6 @@
 import { memo, useEffect, useState, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import Markdown from "react-markdown";
+import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
@@ -173,7 +173,18 @@ interface MarkdownPreviewProps {
   noteDir?: string;
 }
 
-const remarkPluginsBase = [remarkGfm, remarkAlerts, remarkImgHtml];
+const remarkPluginsBase = [remarkGfm, remarkAlerts];
+
+// react-markdown's defaultUrlTransform empties every scheme outside http(s)/mailto/… — which
+// kills legitimate img srcs this app must load (data: pasted images, file:, tauri asset:).
+// Keep the default policy for links, but for img src only strip active-script schemes; the
+// actual loading is confined to <img> (inert for scripts) + the asset-protocol scope.
+const urlTransform = (url: string, key: string): string => {
+  if (key === "src") {
+    return /^\s*(javascript|vbscript):/i.test(url) ? "" : url;
+  }
+  return defaultUrlTransform(url);
+};
 const sanitizeSchema = {
   ...defaultSchema,
   tagNames: [...(defaultSchema.tagNames ?? []), "mark", "center", "font", "u", "abbr"],
@@ -463,13 +474,16 @@ function MarkdownPreviewImpl({
     };
   }, [hasMath, katexPlugins]);
 
-  const remarkPlugins = useMemo<Parameters<typeof Markdown>[0]["remarkPlugins"]>(
-    () =>
-      (katexPlugins
-        ? [...remarkPluginsBase, katexPlugins.remarkMath]
-        : remarkPluginsBase) as Parameters<typeof Markdown>[0]["remarkPlugins"],
-    [katexPlugins],
-  );
+  const remarkPlugins = useMemo<Parameters<typeof Markdown>[0]["remarkPlugins"]>(() => {
+    // convertHtml only when HTML rendering is OFF — with it ON, rehype-raw + sanitize render the
+    // full tag (class/height/align/% width), which the narrow whitelist conversion would drop.
+    const plugins = [
+      ...remarkPluginsBase,
+      [remarkImgHtml, { convertHtml: !renderHtml }],
+      ...(katexPlugins ? [katexPlugins.remarkMath] : []),
+    ];
+    return plugins as Parameters<typeof Markdown>[0]["remarkPlugins"];
+  }, [katexPlugins, renderHtml]);
   const rehypePlugins = useMemo<Parameters<typeof Markdown>[0]["rehypePlugins"]>(() => {
     const base = renderHtml ? rehypePluginsWithHtmlBase : rehypePluginsBase;
     return (katexPlugins ? [...base, katexPlugins.rehypeKatex] : base) as Parameters<
@@ -484,6 +498,7 @@ function MarkdownPreviewImpl({
           remarkPlugins={remarkPlugins}
           rehypePlugins={rehypePlugins}
           components={components}
+          urlTransform={urlTransform}
         >
           {content}
         </Markdown>
