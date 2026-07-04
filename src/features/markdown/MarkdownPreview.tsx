@@ -9,6 +9,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Components } from "react-markdown";
 import remarkAlerts from "./remarkAlerts";
+import remarkImgHtml from "./remarkImgHtml";
 import { Mermaid } from "./Mermaid";
 import { resolveMarkdownImageSrc } from "./imageSrc";
 
@@ -172,7 +173,7 @@ interface MarkdownPreviewProps {
   noteDir?: string;
 }
 
-const remarkPluginsBase = [remarkGfm, remarkAlerts];
+const remarkPluginsBase = [remarkGfm, remarkAlerts, remarkImgHtml];
 const sanitizeSchema = {
   ...defaultSchema,
   tagNames: [...(defaultSchema.tagNames ?? []), "mark", "center", "font", "u", "abbr"],
