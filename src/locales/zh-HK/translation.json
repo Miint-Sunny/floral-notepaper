@@ -41,9 +41,11 @@
       "insertColRight": "在右側插入列",
       "deleteRow": "刪除本行",
       "deleteCol": "刪除本列",
+      "align": "對齊",
       "alignLeft": "左對齊",
       "alignCenter": "置中",
       "alignRight": "右對齊",
+      "editSource": "編輯原始碼",
       "deleteTable": "刪除表格"
     },
     "tile": {

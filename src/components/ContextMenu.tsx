@@ -34,9 +34,23 @@ const TABLE_CELL_SELECTOR =
  * eager bundle and must not pull in the lazy editor chunk). The actual table edit is run by the
  * LiveEditor via a CustomEvent; here we only need the cell + its coordinates for menu state.
  */
-function findTableCell(
-  target: HTMLElement,
-): { cell: HTMLElement; bodyRow: number; col: number; cols: number } | null {
+type CellAlign = "left" | "center" | "right" | null;
+
+/** A flyout-submenu entry (e.g. the table alignment group). */
+interface MenuChild {
+  label: string;
+  action: () => void | Promise<void>;
+  checked?: boolean;
+}
+
+function findTableCell(target: HTMLElement): {
+  cell: HTMLElement;
+  bodyRow: number;
+  col: number;
+  cols: number;
+  /** The clicked column's current alignment (the widget mirrors it as inline text-align). */
+  align: CellAlign;
+} | null {
   const cell = target.closest<HTMLElement>(TABLE_CELL_SELECTOR);
   const row = cell?.parentElement;
   if (!cell || !row) return null;
@@ -44,7 +58,9 @@ function findTableCell(
   const isHeader = cell.tagName === "TH";
   const bodyRow = isHeader ? -1 : Array.from(row.parentElement?.children ?? []).indexOf(row);
   const cols = cell.closest(".cm-md-table-wrap")?.querySelectorAll("thead th").length ?? 0;
-  return { cell, bodyRow, col, cols };
+  const ta = cell.style.textAlign;
+  const align: CellAlign = ta === "left" || ta === "center" || ta === "right" ? ta : null;
+  return { cell, bodyRow, col, cols, align };
 }
 
 export function ContextMenuProvider({ children }: { children: React.ReactNode }) {
@@ -52,12 +68,27 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [menuClosing, setMenuClosing] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  /** Open flyout submenu (e.g. the table "对齐" group): keyed by the parent item's label, anchored
+   *  to the parent row's rect. Rendered as a SIBLING fixed panel — the main menu container has
+   *  overflow-hidden (rounded corners), a nested flyout would be clipped. */
+  const [subMenu, setSubMenu] = useState<{
+    key: string;
+    anchorLeft: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const subMenuRef = useRef<HTMLDivElement>(null);
   const editableTargetRef = useRef<HTMLInputElement | HTMLTextAreaElement | HTMLElement | null>(
     null,
   );
   // Table right-click context (resolved purely via DOM; commands run via CustomEvent → LiveEditor).
   const tableCellRef = useRef<HTMLElement | null>(null);
-  const tableInfoRef = useRef<{ bodyRow: number; col: number; cols: number } | null>(null);
+  const tableInfoRef = useRef<{
+    bodyRow: number;
+    col: number;
+    cols: number;
+    align: CellAlign;
+  } | null>(null);
   const liveTargetRef = useRef<HTMLElement | null>(null);
   const clickPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const tileCtrlCloseRef = useRef(true);
@@ -129,7 +160,12 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       editableTargetRef.current = target;
       tableCellRef.current = tableCell?.cell ?? null;
       tableInfoRef.current = tableCell
-        ? { bodyRow: tableCell.bodyRow, col: tableCell.col, cols: tableCell.cols }
+        ? {
+            bodyRow: tableCell.bodyRow,
+            col: tableCell.col,
+            cols: tableCell.cols,
+            align: tableCell.align,
+          }
         : null;
       liveTargetRef.current = liveEditor ? target : null;
       clickPosRef.current = { x: event.clientX, y: event.clientY };
@@ -186,6 +222,33 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
     }
     if (x !== menu.x || y !== menu.y) setMenu((prev) => (prev ? { ...prev, x, y } : prev));
   }, [menu]);
+
+  // The flyout lives and dies with the menu; hide it the instant the menu starts closing.
+  useEffect(() => {
+    if (!menu || menuClosing) setSubMenu(null);
+  }, [menu, menuClosing]);
+
+  // Measured clamp for the flyout: overflowing right → flip to the parent's left; then clamp
+  // vertically. Same layout-effect pattern as the main menu (no flicker, idempotent).
+  useLayoutEffect(() => {
+    if (!subMenu) return;
+    const el = subMenuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const margin = 4;
+    let { x, y } = subMenu;
+    if (rect.width > 0 && x + rect.width > window.innerWidth - margin) {
+      x = Math.max(margin, subMenu.anchorLeft - rect.width - 2);
+    }
+    if (rect.height > 0) {
+      if (y + rect.height > window.innerHeight - margin)
+        y = window.innerHeight - rect.height - margin;
+      if (y < margin) y = margin;
+    }
+    if (x !== subMenu.x || y !== subMenu.y) {
+      setSubMenu((prev) => (prev ? { ...prev, x, y } : prev));
+    }
+  }, [subMenu]);
 
   useEffect(() => {
     if (!menuClosing || !menu) return;
@@ -368,9 +431,30 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
           (info?.cols ?? 0) <= 1,
         ),
         sep,
-        ti(t("contextMenu.table.alignLeft", { defaultValue: "左对齐" }), "alignLeft"),
-        ti(t("contextMenu.table.alignCenter", { defaultValue: "居中" }), "alignCenter"),
-        ti(t("contextMenu.table.alignRight", { defaultValue: "右对齐" }), "alignRight"),
+        {
+          label: t("contextMenu.table.align", { defaultValue: "对齐" }),
+          shortcut: "",
+          action: () => {},
+          disabled: false,
+          children: [
+            {
+              label: t("contextMenu.table.alignLeft", { defaultValue: "左对齐" }),
+              action: () => fireTableCommand("alignLeft"),
+              checked: info?.align === "left",
+            },
+            {
+              label: t("contextMenu.table.alignCenter", { defaultValue: "居中" }),
+              action: () => fireTableCommand("alignCenter"),
+              checked: info?.align === "center",
+            },
+            {
+              label: t("contextMenu.table.alignRight", { defaultValue: "右对齐" }),
+              action: () => fireTableCommand("alignRight"),
+              checked: info?.align === "right",
+            },
+          ],
+        },
+        ti(t("contextMenu.table.editSource", { defaultValue: "编辑源码" }), "editSource"),
         sep,
         ti(
           t("contextMenu.table.deleteTable", { defaultValue: "删除表格" }),
@@ -416,13 +500,32 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
             event.stopPropagation();
           }}
         >
-          {items.map((item, index) =>
-            "separator" in item ? (
-              <div key={index} className="mx-2 my-1 h-px bg-paper-deep/40" />
-            ) : (
+          {items.map((item, index) => {
+            if ("separator" in item) {
+              return <div key={index} className="mx-2 my-1 h-px bg-paper-deep/40" />;
+            }
+            const children = "children" in item ? item.children : undefined;
+            const openSub = (el: HTMLElement) => {
+              const rect = el.getBoundingClientRect();
+              setSubMenu({
+                key: item.label,
+                anchorLeft: rect.left,
+                x: rect.right + 2,
+                y: rect.top - 6,
+              });
+            };
+            return (
               <button
                 key={item.label}
-                onClick={() => void item.action()}
+                onClick={(event) => {
+                  if (children) openSub(event.currentTarget);
+                  else void item.action();
+                }}
+                onMouseEnter={(event) => {
+                  // Hover opens a group's flyout; hovering any plain item closes it.
+                  if (children) openSub(event.currentTarget);
+                  else setSubMenu(null);
+                }}
                 disabled={item.disabled}
                 className={`w-full flex items-center justify-between px-3 py-1.5 text-[12px] font-body transition-colors cursor-pointer disabled:text-ink-ghost/40 disabled:cursor-default disabled:hover:bg-transparent ${
                   "tone" in item && item.tone === "danger"
@@ -431,16 +534,55 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
                 }`}
               >
                 <span>{item.label}</span>
-                {item.shortcut && (
-                  <span className="text-[10px] text-ink-ghost/60 font-mono ml-6">
-                    {item.shortcut}
-                  </span>
+                {children ? (
+                  <span className="text-[10px] text-ink-ghost/60 ml-6">▸</span>
+                ) : (
+                  item.shortcut && (
+                    <span className="text-[10px] text-ink-ghost/60 font-mono ml-6">
+                      {item.shortcut}
+                    </span>
+                  )
                 )}
               </button>
-            ),
-          )}
+            );
+          })}
         </div>
       )}
+      {menu &&
+        subMenu &&
+        (() => {
+          const parent = items.find(
+            (i) => !("separator" in i) && "children" in i && i.label === subMenu.key,
+          );
+          const children =
+            parent && !("separator" in parent) && "children" in parent
+              ? (parent.children as MenuChild[] | undefined)
+              : undefined;
+          if (!children) return null;
+          return (
+            <div
+              ref={subMenuRef}
+              className={`fixed z-[9999] min-w-[120px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-hidden select-none animate-menu-enter`}
+              style={{ left: subMenu.x, top: subMenu.y }}
+              onMouseDown={(event) => {
+                // Same as the main menu: keep focus (and the selection) on the underlying cell.
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+            >
+              {children.map((child) => (
+                <button
+                  key={child.label}
+                  onClick={() => void child.action()}
+                  className="w-full flex items-center justify-between px-3 py-1.5 text-[12px] font-body transition-colors cursor-pointer text-ink-soft hover:bg-bamboo-mist/60 hover:text-bamboo"
+                >
+                  <span>{child.label}</span>
+                  {child.checked && <span className="text-[10px] text-bamboo ml-6">✓</span>}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
     </>
   );
 }

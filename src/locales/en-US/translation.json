@@ -41,9 +41,11 @@
       "insertColRight": "Insert Column Right",
       "deleteRow": "Delete Row",
       "deleteCol": "Delete Column",
+      "align": "Alignment",
       "alignLeft": "Align Left",
       "alignCenter": "Align Center",
       "alignRight": "Align Right",
+      "editSource": "Edit Source",
       "deleteTable": "Delete Table"
     },
     "tile": {

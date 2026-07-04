@@ -29,9 +29,11 @@
       "insertColRight": "右に列を挿入",
       "deleteRow": "行を削除",
       "deleteCol": "列を削除",
+      "align": "揃え",
       "alignLeft": "左揃え",
       "alignCenter": "中央揃え",
       "alignRight": "右揃え",
+      "editSource": "ソースを編集",
       "deleteTable": "表を削除"
     },
     "tile": {
