@@ -6,6 +6,7 @@ import {
   isImageOnlyHtml,
   parseImgTag,
   setImgTagWidth,
+  unescapeMarkdown,
 } from "./imageSizing";
 
 describe("isImageOnlyHtml", () => {
@@ -137,6 +138,18 @@ describe("setImgTagWidth", () => {
     expect(setImgTagWidth('<img src="a.png" style="max-width: 100%;">', 90)).toBe(
       '<img src="a.png" style="width: 90px; max-width: 100%;">',
     );
+  });
+});
+
+describe("unescapeMarkdown", () => {
+  it("removes backslash escapes before ASCII punctuation", () => {
+    expect(unescapeMarkdown("Foo_\\(bar\\).png")).toBe("Foo_(bar).png");
+    expect(unescapeMarkdown('say \\"hi\\"')).toBe('say "hi"');
+    expect(unescapeMarkdown("a\\\\b")).toBe("a\\b");
+  });
+  it("keeps backslashes that are not CommonMark escapes", () => {
+    expect(unescapeMarkdown("中\\文")).toBe("中\\文");
+    expect(unescapeMarkdown("a\\ b")).toBe("a\\ b");
   });
 });
 

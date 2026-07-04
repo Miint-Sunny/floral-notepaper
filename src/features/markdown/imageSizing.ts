@@ -51,6 +51,16 @@ export function imgWidthStyle(widthPx: number): string {
   return `width: ${Math.round(widthPx)}px; max-width: 100%;`;
 }
 
+/**
+ * Undo CommonMark backslash escapes (`\(` `\"` `\\` …) in a raw markdown source slice. The parser
+ * exposes url / alt / title spans UNPROCESSED; rendering them raw shows stray backslashes, and
+ * baking them into an `<img>` tag on resize would corrupt the note permanently (a `\(`-escaped URL
+ * becomes a literally-backslashed, broken src). Only ASCII punctuation is escapable per CommonMark.
+ */
+export function unescapeMarkdown(value: string): string {
+  return value.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, "$1");
+}
+
 export interface ImgTagInfo {
   /** Entity-decoded attribute values. */
   src: string;

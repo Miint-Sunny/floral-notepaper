@@ -9,7 +9,13 @@ import {
   highlightCodeToLines,
 } from "./codeHighlight";
 import { parseTableModel, serializeTable, type TableAlign, type TableModel } from "./tableModel";
-import { buildImgTag, isImageOnlyHtml, parseImgTag, setImgTagWidth } from "../imageSizing";
+import {
+  buildImgTag,
+  isImageOnlyHtml,
+  parseImgTag,
+  setImgTagWidth,
+  unescapeMarkdown,
+} from "../imageSizing";
 import DOMPurify from "dompurify";
 
 const COPY_ICON =
@@ -407,6 +413,33 @@ function nodeRangeAt(
   return node ? { from: node.from, to: node.to } : null;
 }
 
+/** `nodeRangeAt` with a same-line scan fallback. A block widget anchors at the LINE start, but the
+ *  node can begin after 1–3 spaces of indentation (lezer's HTMLBlock excludes the indent), where a
+ *  side-1 resolve at line start cannot enter it — the scan finds the named node within the line. */
+function nodeRangeNear(
+  view: EditorView,
+  pos: number,
+  names: readonly string[],
+): { from: number; to: number } | null {
+  const direct = nodeRangeAt(view, pos, names);
+  if (direct) return direct;
+  const line = view.state.doc.lineAt(pos);
+  let found: { from: number; to: number } | null = null;
+  syntaxTree(view.state).iterate({
+    from: line.from,
+    to: line.to,
+    enter: (n) => {
+      if (found) return false;
+      if (names.includes(n.name)) {
+        found = { from: n.from, to: n.to };
+        return false;
+      }
+      return undefined;
+    },
+  });
+  return found;
+}
+
 /**
  * Rendered image heights by resolved src + width spec, feeding `estimatedHeight` so an off-screen
  * image line is not under-estimated to one text line — the same anti-teleport lever as code blocks
@@ -437,7 +470,8 @@ function attachImageResizeHandle(
   view: EditorView,
   wrap: HTMLElement,
   img: HTMLImageElement,
-  applyWidth: (widthPx: number) => void,
+  /** Writes the width into the note source; returns whether a dispatch actually happened. */
+  applyWidth: (widthPx: number) => boolean,
 ): void {
   const handle = document.createElement("span");
   handle.className = "cm-md-image-handle";
@@ -446,18 +480,26 @@ function attachImageResizeHandle(
     e.preventDefault();
     e.stopPropagation();
   });
+  let active = false;
   handle.addEventListener("pointerdown", (e) => {
+    // Left/primary pointer only: a right-button press must stay a context-menu click (macOS fires
+    // contextmenu while the button is held — arming the drag would commit a width write on release),
+    // and a second touch mid-drag must not start a competing gesture.
+    if (e.button !== 0 || !e.isPrimary || active) return;
     e.preventDefault();
     e.stopPropagation();
+    active = true;
+    const pointerId = e.pointerId;
     const startX = e.clientX;
     const startW = img.getBoundingClientRect().width;
     const prevInlineWidth = img.style.width;
     const prevInlineMax = img.style.maxWidth;
     const maxW = Math.max(60, view.contentDOM.clientWidth - 8);
     let lastW = Math.round(startW);
-    handle.setPointerCapture(e.pointerId);
+    handle.setPointerCapture(pointerId);
     wrap.classList.add("cm-md-image-resizing");
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       lastW = Math.round(Math.min(maxW, Math.max(40, startW + (ev.clientX - startX))));
       img.style.width = `${lastW}px`;
       img.style.maxWidth = "100%";
@@ -467,16 +509,21 @@ function attachImageResizeHandle(
       handle.removeEventListener("pointerup", onUp);
       handle.removeEventListener("pointercancel", onCancel);
       wrap.classList.remove("cm-md-image-resizing");
-      if (commit && Math.abs(lastW - startW) >= 1) {
-        applyWidth(lastW);
-      } else {
-        // Cancelled / unchanged: restore whatever inline width the source-driven render had.
+      active = false;
+      const committed = commit && Math.abs(lastW - startW) >= 1 && applyWidth(lastW);
+      if (!committed) {
+        // Cancelled, unchanged, or the write-back aborted (range not found / surgery bailed):
+        // restore the source-driven inline width so the screen never diverges from the file.
         img.style.width = prevInlineWidth;
         img.style.maxWidth = prevInlineMax;
       }
     };
-    const onUp = () => finish(true);
-    const onCancel = () => finish(false);
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId === pointerId) finish(true);
+    };
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId === pointerId) finish(false);
+    };
     handle.addEventListener("pointermove", onMove);
     handle.addEventListener("pointerup", onUp);
     handle.addEventListener("pointercancel", onCancel);
@@ -485,6 +532,9 @@ function attachImageResizeHandle(
 }
 
 export class ImageWidget extends WidgetType {
+  /** src/alt/title are the RAW markdown slices (backslash escapes intact) — the raw src is what a
+   *  write-back verifies against the document bytes. Unescaped forms are derived for rendering and
+   *  for the `<img>` conversion (baking `\(`/`\"` into the tag would corrupt the note). */
   constructor(
     readonly src: string,
     readonly alt: string,
@@ -502,19 +552,22 @@ export class ImageWidget extends WidgetType {
       other.resizable === this.resizable
     );
   }
+  private get resolvedSrc(): string {
+    return this.resolve(unescapeMarkdown(this.src));
+  }
   /** Markdown images carry no width — keyed as "auto" (the rendered, 60%-capped height). */
   get estimatedHeight() {
-    return imageHeightCache.get(imageHeightKey(this.resolve(this.src), null)) ?? -1;
+    return imageHeightCache.get(imageHeightKey(this.resolvedSrc, null)) ?? -1;
   }
   toDOM(view: EditorView) {
     const wrap = document.createElement("span");
     wrap.className = "cm-md-image-wrap";
     wrap.setAttribute("contenteditable", "false");
-    const resolved = this.resolve(this.src);
+    const resolved = this.resolvedSrc;
     const img = document.createElement("img");
     img.src = resolved;
-    img.alt = this.alt;
-    if (this.title) img.title = this.title;
+    img.alt = unescapeMarkdown(this.alt);
+    if (this.title) img.title = unescapeMarkdown(this.title);
     img.loading = "lazy";
     img.className = "cm-md-image";
     trackImageHeight(img, imageHeightKey(resolved, null));
@@ -527,18 +580,28 @@ export class ImageWidget extends WidgetType {
         try {
           pos = view.posAtDOM(wrap);
         } catch {
-          return; // detached mid-gesture (doc changed under the drag) — abort, never guess a range
+          return false;
         }
         const range = nodeRangeAt(view, pos, ["Image"]);
-        if (!range) return;
+        if (!range) return false;
+        // posAtDOM does NOT throw for a node CM6 disowned mid-gesture — it resolves to 0 or
+        // doc.length, which could name a DIFFERENT image. Only rewrite a range whose bytes still
+        // contain this widget's raw src.
+        if (!view.state.doc.sliceString(range.from, range.to).includes(this.src)) return false;
         view.dispatch({
           changes: {
             from: range.from,
             to: range.to,
-            insert: buildImgTag({ src: this.src, alt: this.alt, title: this.title, widthPx }),
+            insert: buildImgTag({
+              src: unescapeMarkdown(this.src),
+              alt: unescapeMarkdown(this.alt),
+              title: this.title ? unescapeMarkdown(this.title) : null,
+              widthPx,
+            }),
           },
           userEvent: "input",
         });
+        return true;
       });
     }
     return wrap;
@@ -1210,17 +1273,22 @@ function wireImgOnlyHtml(
     try {
       pos = view.posAtDOM(host);
     } catch {
-      return;
+      return false;
     }
-    const range = nodeRangeAt(view, pos, nodeNames);
-    if (!range) return;
+    // nodeRangeNear: an indented HTMLBlock starts AFTER the line-start the widget anchors at.
+    const range = nodeRangeNear(view, pos, nodeNames);
+    if (!range) return false;
     const current = view.state.doc.sliceString(range.from, range.to);
+    // posAtDOM does NOT throw for a disowned node (it resolves to 0/doc.length) — only operate on
+    // a range that still holds THIS image's tag. setImgTagWidth's img-only guard does the rest.
+    if (parseImgTag(current)?.src !== info.src) return false;
     const next = setImgTagWidth(current, widthPx);
-    if (next == null || next === current) return;
+    if (next == null || next === current) return false;
     view.dispatch({
       changes: { from: range.from, to: range.to, insert: next },
       userEvent: "input",
     });
+    return true;
   });
 }
 
