@@ -181,6 +181,49 @@ export function liveEditorTheme(fontSize: number) {
       margin: "0.4em auto",
       borderRadius: "4px",
     },
+    // Resize wrapper: takes over the image's layout role (block / 60% cap / centered) so the
+    // handle can anchor to the image's own corner; `fit-content` keeps margin-auto centering.
+    ".cm-md-image-wrap": {
+      position: "relative",
+      display: "block",
+      width: "fit-content",
+      maxWidth: "60%",
+      margin: "0.4em auto",
+    },
+    ".cm-md-image-wrap > .cm-md-image": {
+      maxWidth: "100%",
+      margin: "0",
+    },
+    // Raw-HTML <img> keeps its natural inline placement — no 60% cap, the user's width rules.
+    ".cm-md-image-wrap.cm-md-image-wrap--html": {
+      display: "inline-block",
+      maxWidth: "100%",
+      margin: "0",
+      verticalAlign: "bottom",
+    },
+    // While dragging, lift the 60% cap so the live preview can grow past it (the written width
+    // is an explicit HTML width and won't be capped after commit either).
+    ".cm-md-image-wrap.cm-md-image-resizing": {
+      maxWidth: "100%",
+    },
+    ".cm-md-image-handle": {
+      position: "absolute",
+      right: "3px",
+      bottom: "6px",
+      width: "11px",
+      height: "11px",
+      boxSizing: "border-box",
+      border: "2px solid var(--color-bamboo)",
+      backgroundColor: "var(--color-paper)",
+      borderRadius: "3px",
+      cursor: "nwse-resize",
+      opacity: "0",
+      transition: "opacity 0.12s ease",
+      touchAction: "none",
+    },
+    ".cm-md-image-wrap:hover .cm-md-image-handle, .cm-md-image-resizing .cm-md-image-handle": {
+      opacity: "1",
+    },
     ".cm-md-html-block": {
       margin: "0.4em 0",
       overflowX: "auto",

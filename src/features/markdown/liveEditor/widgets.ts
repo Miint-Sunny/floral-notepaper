@@ -9,6 +9,7 @@ import {
   highlightCodeToLines,
 } from "./codeHighlight";
 import { parseTableModel, serializeTable, type TableAlign, type TableModel } from "./tableModel";
+import { buildImgTag, isImageOnlyHtml, parseImgTag, setImgTagWidth } from "../imageSizing";
 import DOMPurify from "dompurify";
 
 const COPY_ICON =
@@ -394,24 +395,153 @@ export class CheckboxWidget extends WidgetType {
 }
 
 /** Renders an inline image. `resolve` maps the markdown src to a usable URL. */
+/** The source range of the syntax node named in `names` covering `pos` (computed at runtime — edits
+ *  shift construction-time offsets; same pattern as `tableRangeAt`). */
+function nodeRangeAt(
+  view: EditorView,
+  pos: number,
+  names: readonly string[],
+): { from: number; to: number } | null {
+  let node: SyntaxNode | null = syntaxTree(view.state).resolveInner(pos, 1);
+  while (node && !names.includes(node.name)) node = node.parent;
+  return node ? { from: node.from, to: node.to } : null;
+}
+
+/**
+ * Rendered image heights by resolved src + width spec, feeding `estimatedHeight` so an off-screen
+ * image line is not under-estimated to one text line — the same anti-teleport lever as code blocks
+ * and tables (task #8). CM6 consumes inline widgets' estimatedHeight too (its height map raises a
+ * line's estimate for any widget ≥5px). Session-scoped; repopulated on first render.
+ */
+const imageHeightCache = new Map<string, number>();
+function imageHeightKey(resolvedSrc: string, widthPx: number | null): string {
+  return `${resolvedSrc}|${widthPx ?? "auto"}`;
+}
+
+/** Cache the rendered height once the image has loaded (lazy images off-screen simply stay unknown). */
+function trackImageHeight(img: HTMLImageElement, key: string): void {
+  img.addEventListener("load", () => {
+    const h = img.getBoundingClientRect().height;
+    if (h > 0) imageHeightCache.set(key, h);
+  });
+}
+
+/**
+ * Typora-style resize: a drag handle in the image's bottom-right corner. Dragging previews the
+ * width live (inline style only); releasing calls `applyWidth` once, which writes the width back
+ * into the note's source. The gesture is fully owned by the handle — mousedown/pointerdown are
+ * stopped so neither CM6 nor the widget's own swap-to-source click sees it, and NOTHING is
+ * dispatched or measured until pointerup (orthogonal to the click-teleport guards by design).
+ */
+function attachImageResizeHandle(
+  view: EditorView,
+  wrap: HTMLElement,
+  img: HTMLImageElement,
+  applyWidth: (widthPx: number) => void,
+): void {
+  const handle = document.createElement("span");
+  handle.className = "cm-md-image-handle";
+  handle.setAttribute("aria-hidden", "true");
+  handle.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  handle.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = img.getBoundingClientRect().width;
+    const prevInlineWidth = img.style.width;
+    const prevInlineMax = img.style.maxWidth;
+    const maxW = Math.max(60, view.contentDOM.clientWidth - 8);
+    let lastW = Math.round(startW);
+    handle.setPointerCapture(e.pointerId);
+    wrap.classList.add("cm-md-image-resizing");
+    const onMove = (ev: PointerEvent) => {
+      lastW = Math.round(Math.min(maxW, Math.max(40, startW + (ev.clientX - startX))));
+      img.style.width = `${lastW}px`;
+      img.style.maxWidth = "100%";
+    };
+    const finish = (commit: boolean) => {
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onUp);
+      handle.removeEventListener("pointercancel", onCancel);
+      wrap.classList.remove("cm-md-image-resizing");
+      if (commit && Math.abs(lastW - startW) >= 1) {
+        applyWidth(lastW);
+      } else {
+        // Cancelled / unchanged: restore whatever inline width the source-driven render had.
+        img.style.width = prevInlineWidth;
+        img.style.maxWidth = prevInlineMax;
+      }
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onUp);
+    handle.addEventListener("pointercancel", onCancel);
+  });
+  wrap.appendChild(handle);
+}
+
 export class ImageWidget extends WidgetType {
   constructor(
     readonly src: string,
     readonly alt: string,
+    readonly title: string | null,
     readonly resolve: (src: string) => string,
+    readonly resizable: boolean,
   ) {
     super();
   }
   eq(other: ImageWidget) {
-    return other.src === this.src && other.alt === this.alt;
+    return (
+      other.src === this.src &&
+      other.alt === this.alt &&
+      other.title === this.title &&
+      other.resizable === this.resizable
+    );
   }
-  toDOM() {
+  /** Markdown images carry no width — keyed as "auto" (the rendered, 60%-capped height). */
+  get estimatedHeight() {
+    return imageHeightCache.get(imageHeightKey(this.resolve(this.src), null)) ?? -1;
+  }
+  toDOM(view: EditorView) {
+    const wrap = document.createElement("span");
+    wrap.className = "cm-md-image-wrap";
+    wrap.setAttribute("contenteditable", "false");
+    const resolved = this.resolve(this.src);
     const img = document.createElement("img");
-    img.src = this.resolve(this.src);
+    img.src = resolved;
     img.alt = this.alt;
+    if (this.title) img.title = this.title;
     img.loading = "lazy";
     img.className = "cm-md-image";
-    return img;
+    trackImageHeight(img, imageHeightKey(resolved, null));
+    wrap.appendChild(img);
+    if (this.resizable) {
+      // Releasing the handle converts the markdown image into a Typora-style HTML <img> — inline
+      // HTML is the only markdown-portable width carrier. alt/title survive the conversion.
+      attachImageResizeHandle(view, wrap, img, (widthPx) => {
+        let pos: number;
+        try {
+          pos = view.posAtDOM(wrap);
+        } catch {
+          return; // detached mid-gesture (doc changed under the drag) — abort, never guess a range
+        }
+        const range = nodeRangeAt(view, pos, ["Image"]);
+        if (!range) return;
+        view.dispatch({
+          changes: {
+            from: range.from,
+            to: range.to,
+            insert: buildImgTag({ src: this.src, alt: this.alt, title: this.title, widthPx }),
+          },
+          userEvent: "input",
+        });
+      });
+    }
+    return wrap;
   }
   ignoreEvent() {
     return true;
@@ -1041,29 +1171,90 @@ function renderHtmlFragment(
   return frag;
 }
 
+/** Estimated height for an img-only raw-HTML widget, from the rendered-height cache. */
+function imgOnlyHtmlEstimatedHeight(source: string, resolve: (src: string) => string): number {
+  if (!isImageOnlyHtml(source)) return -1;
+  const info = parseImgTag(source);
+  if (!info) return -1;
+  return imageHeightCache.get(imageHeightKey(resolve(info.src), info.widthPx)) ?? -1;
+}
+
+/**
+ * When an img-only raw-HTML widget just rendered, wire up height tracking + the resize handle.
+ * Resizing surgically updates the tag's style width in the note source (`setImgTagWidth` — every
+ * other byte of the user's tag is preserved; on any parse doubt it returns null and the resize is
+ * dropped). The tag source and its range are re-read from the CURRENT document at release time —
+ * never from construction-time state (the aligns-staleness lesson from tables).
+ */
+function wireImgOnlyHtml(
+  view: EditorView,
+  host: HTMLElement,
+  source: string,
+  resolve: (src: string) => string,
+  resizable: boolean,
+  nodeNames: readonly string[],
+): void {
+  if (!isImageOnlyHtml(source)) return;
+  const info = parseImgTag(source);
+  const img = host.querySelector("img");
+  if (!info || !img) return;
+  trackImageHeight(img, imageHeightKey(resolve(info.src), info.widthPx));
+  if (!resizable) return;
+  // Position the handle on the image itself, not the (possibly full-width) widget box.
+  const imgWrap = document.createElement("span");
+  imgWrap.className = "cm-md-image-wrap cm-md-image-wrap--html";
+  img.replaceWith(imgWrap);
+  imgWrap.appendChild(img);
+  attachImageResizeHandle(view, imgWrap, img, (widthPx) => {
+    let pos: number;
+    try {
+      pos = view.posAtDOM(host);
+    } catch {
+      return;
+    }
+    const range = nodeRangeAt(view, pos, nodeNames);
+    if (!range) return;
+    const current = view.state.doc.sliceString(range.from, range.to);
+    const next = setImgTagWidth(current, widthPx);
+    if (next == null || next === current) return;
+    view.dispatch({
+      changes: { from: range.from, to: range.to, insert: next },
+      userEvent: "input",
+    });
+  });
+}
+
 /** Read-only render of a block-level raw HTML node (`<table>`, `<div>`, …). Click → edit source. */
 export class HtmlBlockWidget extends WidgetType {
   constructor(
     readonly source: string,
     readonly from: number,
     readonly resolveImageSrc: (src: string) => string,
+    readonly resizable: boolean,
   ) {
     super();
   }
   eq(other: HtmlBlockWidget) {
-    return other.source === this.source && other.from === this.from;
+    return (
+      other.source === this.source && other.from === this.from && other.resizable === this.resizable
+    );
+  }
+  get estimatedHeight() {
+    return imgOnlyHtmlEstimatedHeight(this.source, this.resolveImageSrc);
   }
   toDOM(view: EditorView) {
     const wrap = document.createElement("div");
     wrap.className = "cm-md-html-block";
     wrap.appendChild(renderHtmlFragment(this.source, this.resolveImageSrc));
     // Read-only: clicking anywhere drops the cursor into the raw HTML source (swap-to-source),
-    // mirroring TableWidget. No scrollIntoView — the block is already on-screen.
+    // mirroring TableWidget. No scrollIntoView — the block is already on-screen. (The resize
+    // handle stops its own mousedown, so a drag never triggers the swap.)
     wrap.addEventListener("mousedown", (event) => {
       event.preventDefault();
       view.dispatch({ selection: { anchor: this.from } });
       view.focus();
     });
+    wireImgOnlyHtml(view, wrap, this.source, this.resolveImageSrc, this.resizable, ["HTMLBlock"]);
     return wrap;
   }
   ignoreEvent() {
@@ -1076,16 +1267,21 @@ export class HtmlInlineWidget extends WidgetType {
   constructor(
     readonly source: string,
     readonly resolveImageSrc: (src: string) => string,
+    readonly resizable: boolean,
   ) {
     super();
   }
   eq(other: HtmlInlineWidget) {
-    return other.source === this.source;
+    return other.source === this.source && other.resizable === this.resizable;
   }
-  toDOM() {
+  get estimatedHeight() {
+    return imgOnlyHtmlEstimatedHeight(this.source, this.resolveImageSrc);
+  }
+  toDOM(view: EditorView) {
     const span = document.createElement("span");
     span.className = "cm-md-html-inline";
     span.appendChild(renderHtmlFragment(this.source, this.resolveImageSrc));
+    wireImgOnlyHtml(view, span, this.source, this.resolveImageSrc, this.resizable, ["HTMLTag"]);
     return span;
   }
   ignoreEvent() {

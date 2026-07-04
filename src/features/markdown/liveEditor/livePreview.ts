@@ -214,11 +214,26 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
             const urlNode = kids.find((k) => k.name === "URL");
             const marks = kids.filter((k) => k.name === "LinkMark");
             const alt = marks.length >= 2 ? doc.sliceString(marks[0].to, marks[1].from) : "";
-            const src = urlNode ? doc.sliceString(urlNode.from, urlNode.to) : "";
+            // `![x](<url with spaces>)` — the URL node includes the <> wrapper; strip it, both
+            // for rendering and so a resize-conversion never bakes "<…>" into an <img src>.
+            const rawSrc = urlNode ? doc.sliceString(urlNode.from, urlNode.to) : "";
+            const src =
+              rawSrc.startsWith("<") && rawSrc.endsWith(">") ? rawSrc.slice(1, -1) : rawSrc;
+            // `![alt](src "title")` — LinkTitle includes its delimiters ("…" / '…' / (…));
+            // carried through so a resize-conversion to <img> doesn't drop it.
+            const titleNode = kids.find((k) => k.name === "LinkTitle");
+            const rawTitle = titleNode ? doc.sliceString(titleNode.from, titleNode.to) : null;
+            const title = rawTitle && rawTitle.length >= 2 ? rawTitle.slice(1, -1) : null;
             if (src) {
               decorations.push(
                 Decoration.replace({
-                  widget: new ImageWidget(src, alt, options.resolveImageSrc),
+                  widget: new ImageWidget(
+                    src,
+                    alt,
+                    title,
+                    options.resolveImageSrc,
+                    !options.readOnly,
+                  ),
                 }).range(from, to),
               );
               return false;
@@ -235,7 +250,12 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
           if ((options.renderHtml || isImageOnlyHtml(source)) && !isActive(lineFrom, lineTo)) {
             decorations.push(
               Decoration.replace({
-                widget: new HtmlBlockWidget(source, lineFrom, options.resolveImageSrc),
+                widget: new HtmlBlockWidget(
+                  source,
+                  lineFrom,
+                  options.resolveImageSrc,
+                  !options.readOnly,
+                ),
                 block: true,
               }).range(lineFrom, lineTo),
             );
@@ -251,7 +271,7 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
           if ((options.renderHtml || isImageOnlyHtml(source)) && !isActive(from, to)) {
             decorations.push(
               Decoration.replace({
-                widget: new HtmlInlineWidget(source, options.resolveImageSrc),
+                widget: new HtmlInlineWidget(source, options.resolveImageSrc, !options.readOnly),
               }).range(from, to),
             );
             return false;
