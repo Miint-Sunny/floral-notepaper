@@ -12,6 +12,7 @@ import {
   type TableModel,
 } from "./tableModel";
 import { restoreCellFocus, tableRangeAt } from "./widgets";
+import { enterTableSourceEffect } from "./tableSourceMode";
 
 /**
  * Bridges the React right-click menu to an editable live-mode table. The menu (eager bundle, no CM6
@@ -119,6 +120,20 @@ export function alignColumn(ctx: TableCellContext, align: TableAlign): void {
   applyTransform(ctx, (m) => setColumnAlign(m, ctx.col, align), ctx.bodyRow, ctx.col);
 }
 
+/** "编辑源码" escape hatch: force THIS table into raw-source view and put the cursor at its start.
+ *  The mode auto-clears once the selection leaves the table (tableSourceMode.ts) — no way back
+ *  needed. This is the only way to hand-edit markup the cell editor can't express (e.g. `:---:`). */
+export function editTableSource(ctx: TableCellContext): void {
+  const { view } = ctx;
+  const range = tableRangeAt(view, ctx.from) ?? { from: ctx.from, to: ctx.to };
+  view.dispatch({
+    selection: { anchor: range.from },
+    effects: enterTableSourceEffect.of({ from: range.from, to: range.to }),
+    scrollIntoView: true,
+  });
+  view.focus();
+}
+
 /** Remove the whole table (its source range → empty, leaving a blank line). */
 export function removeTable(ctx: TableCellContext): void {
   const { view } = ctx;
@@ -142,6 +157,7 @@ export type TableCommand =
   | "alignLeft"
   | "alignCenter"
   | "alignRight"
+  | "editSource"
   | "deleteTable";
 
 /** Run a table command against the resolved cell context. */
@@ -165,6 +181,8 @@ export function runTableCommand(ctx: TableCellContext, command: TableCommand): v
       return alignColumn(ctx, "center");
     case "alignRight":
       return alignColumn(ctx, "right");
+    case "editSource":
+      return editTableSource(ctx);
     case "deleteTable":
       return removeTable(ctx);
   }

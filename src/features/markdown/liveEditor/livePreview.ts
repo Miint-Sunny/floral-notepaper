@@ -22,6 +22,7 @@ import {
 } from "./widgets";
 import { isEditableTable, parseTableModel } from "./tableModel";
 import { codeLangLoaded } from "./codeHighlight";
+import { enterTableSourceEffect, inTableSourceMode, tableSourceModeField } from "./tableSourceMode";
 import { isImageOnlyHtml } from "../imageSizing";
 
 export interface LivePreviewOptions {
@@ -432,6 +433,18 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
         if (name === "Table") {
           const lineFrom = doc.lineAt(from).from;
           const lineTo = doc.lineAt(to).to;
+          // "编辑源码" escape hatch: the user forced THIS table into raw-source view (the only way
+          // to hand-edit e.g. the `:---:` separator, since editable tables never swap on cursor).
+          // Render it exactly like an active source table; the mode auto-clears when the selection
+          // leaves the range (see tableSourceMode.ts).
+          if (inTableSourceMode(state, lineFrom, lineTo)) {
+            const startLine = doc.lineAt(from).number;
+            const endLine = doc.lineAt(to).number;
+            for (let l = startLine; l <= endLine; l++) {
+              decorations.push(tableSourceLine.range(doc.line(l).from));
+            }
+            return undefined;
+          }
           const source = doc.sliceString(lineFrom, lineTo);
           const lh = options.editorLineHeight ?? 24;
           const model = parseTableModel(source);
@@ -478,10 +491,15 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
 }
 
 export function livePreview(options: LivePreviewOptions): Extension {
-  return StateField.define<DecorationSet>({
+  // tableSourceModeField is a module-level singleton: it survives compartment reconfigures (the
+  // same field instance stays in the new configuration), so an open escape hatch isn't lost when
+  // settings change mid-edit.
+  const decorationsField = StateField.define<DecorationSet>({
     create: (state) => buildDecorations(state, options),
     update: (value, tr) => {
-      const forced = tr.effects.some((e) => e.is(rebuildLivePreviewEffect));
+      const forced = tr.effects.some(
+        (e) => e.is(rebuildLivePreviewEffect) || e.is(enterTableSourceEffect),
+      );
       // During IME composition, defer rebuilding decorations — hiding syntax / swapping
       // widgets mid-compose disrupts the candidate window & caret. Map the existing set
       // through any doc change so positions stay valid; compositionend dispatches a forced
@@ -500,4 +518,5 @@ export function livePreview(options: LivePreviewOptions): Extension {
     },
     provide: (field) => EditorView.decorations.from(field),
   });
+  return [tableSourceModeField, decorationsField];
 }

@@ -44,6 +44,20 @@ function focusCellByX(cells: ArrayLike<HTMLElement>, x: number | null, atStart: 
   return true;
 }
 
+/** Guard against findTableWrap's nearest-match returning a different table's DOM. */
+function wrapWithinRange(
+  view: EditorView,
+  wrap: HTMLElement,
+  range: { from: number; to: number },
+): boolean {
+  try {
+    const pos = view.posAtDOM(wrap);
+    return pos >= range.from && pos <= range.to;
+  } catch {
+    return false;
+  }
+}
+
 function enterTable(view: EditorView, dir: "up" | "down"): boolean {
   // Focus already in a cell → the widget's own keydown owns navigation; don't double-handle.
   const active = view.root.activeElement as HTMLElement | null;
@@ -77,6 +91,10 @@ function enterTable(view: EditorView, dir: "up" | "down"): boolean {
   const wrap = findTableWrap(view, range.from);
   // Editable tables only: a read-only table has no contenteditable cells to land the caret in.
   if (!wrap || !wrap.querySelector('[contenteditable="true"]')) return false;
+  // findTableWrap returns the NEAREST wrap in the whole editor — when THIS table renders as raw
+  // source (编辑源码 escape hatch) or read-only, that wrap can belong to a DIFFERENT table, and
+  // entering it would teleport the caret across the document. Require it to sit in OUR range.
+  if (!wrapWithinRange(view, wrap, range)) return false;
 
   const x = view.coordsAtPos(cur.head)?.left ?? null;
   if (dir === "down") {
@@ -131,6 +149,7 @@ function enterTableHorizontal(view: EditorView, dir: "right" | "left"): boolean 
 
   const wrap = findTableWrap(view, range.from);
   if (!wrap || !wrap.querySelector('[contenteditable="true"]')) return false;
+  if (!wrapWithinRange(view, wrap, range)) return false; // never enter a DIFFERENT table's DOM
   const cells = wrap.querySelectorAll<HTMLElement>(
     'th[contenteditable="true"], td[contenteditable="true"]',
   );
