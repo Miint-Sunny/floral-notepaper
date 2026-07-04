@@ -22,6 +22,7 @@ import {
 } from "./widgets";
 import { isEditableTable, parseTableModel } from "./tableModel";
 import { codeLangLoaded } from "./codeHighlight";
+import { isImageOnlyHtml } from "../imageSizing";
 
 export interface LivePreviewOptions {
   /** Maps a markdown image src to a URL usable in an <img> tag. */
@@ -77,11 +78,8 @@ const BLOCK_NAMES = new Set([
 // A standalone `<img>` tag renders even when `renderHtml` is off: a DOMPurify-sanitized image is
 // no more dangerous than a markdown image, and users expect `<img>` to show. All other raw HTML
 // stays gated behind the renderHtml setting. (resolveImageSrc still applies, so local / relative
-// `<img src>` resolve exactly like markdown images.)
-const IMG_ONLY_HTML_RE = /^<img\b[^>]*>$/i;
-function isImageOnlyHtml(src: string): boolean {
-  return IMG_ONLY_HTML_RE.test(src.trim());
-}
+// `<img src>` resolve exactly like markdown images.) The predicate lives in imageSizing.ts, shared
+// with the preview's narrow-allow and the resize write-back.
 const hideMark = Decoration.replace({});
 const strong = Decoration.mark({ class: "cm-md-strong" });
 const em = Decoration.mark({ class: "cm-md-em" });
