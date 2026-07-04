@@ -29,10 +29,15 @@ export const tableSourceModeField = StateField.define<readonly TableSourceRange[
       // TrackDel: plain mapPos would let a range survive a WHOLE-DOC replacement (note switch),
       // leaving a phantom source-mode range over the next note. When both endpoints were deleted
       // the table itself is gone — drop the range; otherwise map and keep following edits.
+      // `to` maps with assoc +1 so an insertion EXACTLY at the range end grows the range — typing
+      // or pressing Enter at the end of the table's last line is the escape hatch's core use
+      // (hand-adding a row); with assoc -1 the boundary insertion would leave `to` behind, the
+      // keystroke's own selection (head = to + n) would fail the exit prune below, and source mode
+      // would silently drop mid-edit, re-rendering the widget under the user's caret.
       next = next
         .map((r) => {
           const from = tr.changes.mapPos(r.from, 1, MapMode.TrackDel);
-          const to = tr.changes.mapPos(r.to, -1, MapMode.TrackDel);
+          const to = tr.changes.mapPos(r.to, 1, MapMode.TrackDel);
           if (from == null && to == null) return null;
           return {
             from: from ?? tr.changes.mapPos(r.from, 1),

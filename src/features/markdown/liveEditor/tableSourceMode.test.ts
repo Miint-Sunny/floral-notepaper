@@ -53,6 +53,33 @@ describe("tableSourceMode", () => {
     expect(inTableSourceMode(s3, 0, 6)).toBe(false);
   });
 
+  it("stays in mode when typing at the very END of the table (the review-caught boundary)", () => {
+    // The escape hatch's core use: extend the last cell / hand-add a row at the end. An insertion
+    // exactly at r.to must GROW the range (assoc +1); with assoc -1 the keystroke's own selection
+    // (head = to + 1) would fail the exit prune and source mode would drop mid-edit.
+    const s1 = enter(create());
+    const s2 = s1.update({
+      changes: { from: TABLE.to, insert: "x" },
+      selection: { anchor: TABLE.to + 1 },
+    }).state;
+    expect(inTableSourceMode(s2, TABLE.from, TABLE.to + 1)).toBe(true);
+  });
+
+  it("stays in mode when hand-adding a row via Enter at the end of the last line", () => {
+    const s1 = enter(create());
+    const s2 = s1.update({
+      changes: { from: TABLE.to, insert: "\n" },
+      selection: { anchor: TABLE.to + 1 },
+    }).state;
+    expect(inTableSourceMode(s2, TABLE.from, TABLE.to + 1)).toBe(true);
+    // …and typing the new row's first char keeps extending.
+    const s3 = s2.update({
+      changes: { from: TABLE.to + 1, insert: "|" },
+      selection: { anchor: TABLE.to + 2 },
+    }).state;
+    expect(inTableSourceMode(s3, TABLE.from, TABLE.to + 2)).toBe(true);
+  });
+
   it("clears when the whole doc is replaced (note switch)", () => {
     const s1 = enter(create());
     const s2 = s1.update({
