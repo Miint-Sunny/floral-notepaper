@@ -30,7 +30,8 @@ export function countNoteChars(content: string): number {
   return count;
 }
 
-export function metadataFromNote(note: Note): NoteMetadata {
+// Note（读取/保存结果）不携带 sortOrder —— 刷新列表项时从旧列表项透传，保住 manual 序号。
+export function metadataFromNote(note: Note, sortOrder = 0): NoteMetadata {
   return {
     id: note.id,
     title: note.title,
@@ -40,6 +41,7 @@ export function metadataFromNote(note: Note): NoteMetadata {
     updatedAt: note.updatedAt,
     wordCount: note.wordCount,
     preview: buildPreview(note.content),
+    sortOrder,
   };
 }
 

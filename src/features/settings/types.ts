@@ -39,6 +39,10 @@ export interface AppConfig {
   sidebarZoom: number;
   outlineZoom: number;
   codeWrap: boolean;
+  /** 笔记排序模式：time＝updatedAt 倒序（现状）；manual＝按 sortOrder/categoryOrder，拖拽可排。 */
+  noteSortMode: "time" | "manual";
+  /** manual 模式下分类的显示顺序；未列出的排最后。 */
+  categoryOrder: string[];
   liveFullRenderMaxLines: number;
   surfaceWidth?: number;
   surfaceHeight?: number;

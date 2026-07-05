@@ -104,6 +104,13 @@ pub struct AppConfig {
     // 预览代码块自动换行（默认开）。
     #[serde(default = "default_code_wrap")]
     pub code_wrap: bool,
+    // 笔记排序模式："time"＝updatedAt 倒序（现状）；"manual"＝按 sort_order / category_order，
+    // 边栏拖拽可排。全局二选一，不合并（维护者 2026-06-20 定）。
+    #[serde(default = "default_note_sort_mode")]
+    pub note_sort_mode: String,
+    // manual 模式下分类的显示顺序；未列出的分类排在已列出之后（按名称序兜底）。
+    #[serde(default)]
+    pub category_order: Vec<String>,
     /// 即时模式：行数 ≤ 此值的文档整篇全渲染（关掉 CM6 虚拟化 → 无屏外估算 → 无点击弹射）；
     /// 超过则正常虚拟化。可被设置调整、被"渲染过慢"熔断自动降档。
     #[serde(default = "default_live_full_render_max_lines")]
@@ -121,6 +128,14 @@ pub struct AppConfig {
     pub notes_dir: Option<String>,
     #[serde(default, skip_serializing)]
     pub last_known_base_dir: Option<String>,
+}
+
+/// notes_reorder 的一项：把某笔记的 manual 序号写成 sort_order。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteOrder {
+    pub id: String,
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +159,10 @@ pub struct NoteMetadata {
     pub updated_at: DateTime<Utc>,
     pub word_count: usize,
     pub preview: String,
+    // manual 排序模式的序号（越小越靠前）。旧 metadata 无此字段 → 0；首次切 manual 时
+    // 前端按当前可见顺序 seed。time 模式忽略此字段。
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -743,6 +762,8 @@ impl NoteStore {
             updated_at: now,
             word_count,
             preview: preview(&request.content),
+            // manual 模式的"新建追加到末尾"由前端 seed/重排；这里 0 即可（time 模式忽略）。
+            sort_order: 0,
         };
 
         fs::write(&note_path, &request.content)?;
@@ -1081,6 +1102,30 @@ impl NoteStore {
         Ok(result)
     }
 
+    /// manual 排序：批量写回 sort_order（拖拽一次重排 = 一次调用一次落盘）。
+    /// 未出现在 orders 里的笔记不动；无实际变化则不写文件。
+    pub fn reorder_notes(&self, orders: &[NoteOrder]) -> Result<(), AppError> {
+        self.ensure_storage()?;
+        let mut metadata_file = self.load_metadata()?;
+        let mut changed = false;
+        for order in orders {
+            if let Some(note) = metadata_file
+                .notes
+                .iter_mut()
+                .find(|note| note.id == order.id)
+            {
+                if note.sort_order != order.sort_order {
+                    note.sort_order = order.sort_order;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save_metadata(&metadata_file)?;
+        }
+        Ok(())
+    }
+
     fn default_config(&self) -> AppConfig {
         AppConfig {
             locale: default_locale(),
@@ -1126,6 +1171,8 @@ impl NoteStore {
             sidebar_zoom: 1.0,
             outline_zoom: 1.0,
             code_wrap: true,
+            note_sort_mode: default_note_sort_mode(),
+            category_order: Vec::new(),
             live_full_render_max_lines: 2000,
             surface_width: None,
             surface_height: None,
@@ -1395,6 +1442,7 @@ impl NoteStore {
                 updated_at: modified,
                 word_count: count_words(&content),
                 preview: preview(&content),
+                sort_order: 0,
             });
         }
         Ok(())
@@ -1723,6 +1771,10 @@ fn default_code_wrap() -> bool {
     true
 }
 
+fn default_note_sort_mode() -> String {
+    "time".into()
+}
+
 fn default_live_full_render_max_lines() -> u32 {
     2000
 }
@@ -1759,6 +1811,73 @@ mod tests {
     fn test_store(name: &str) -> NoteStore {
         let root = test_root(name);
         NoteStore::new(root.clone(), root)
+    }
+
+    #[test]
+    fn reorder_notes_persists_sort_order() {
+        let store = test_store("reorder");
+        let make = |title: &str| {
+            store
+                .create_note(SaveNoteRequest {
+                    title: title.into(),
+                    content: "x".into(),
+                    category: String::new(),
+                })
+                .expect("create note")
+        };
+        let a = make("a");
+        let b = make("b");
+        let c = make("c");
+
+        // 旧 metadata / 新建笔记的 sort_order 默认 0（serde default 亦兜底老文件）。
+        assert!(store
+            .list_notes()
+            .expect("list")
+            .iter()
+            .all(|n| n.sort_order == 0));
+
+        store
+            .reorder_notes(&[
+                NoteOrder {
+                    id: c.id.clone(),
+                    sort_order: 1,
+                },
+                NoteOrder {
+                    id: a.id.clone(),
+                    sort_order: 2,
+                },
+                NoteOrder {
+                    id: b.id.clone(),
+                    sort_order: 3,
+                },
+                NoteOrder {
+                    id: "missing".into(),
+                    sort_order: 99,
+                }, // 未知 id 忽略
+            ])
+            .expect("reorder");
+
+        let by_id = |id: &str| {
+            store
+                .list_notes()
+                .expect("list")
+                .into_iter()
+                .find(|n| n.id == id)
+                .expect("note present")
+                .sort_order
+        };
+        assert_eq!(by_id(&c.id), 1);
+        assert_eq!(by_id(&a.id), 2);
+        assert_eq!(by_id(&b.id), 3);
+
+        // 无变化的调用不应报错（且是 no-op）。
+        store
+            .reorder_notes(&[NoteOrder {
+                id: a.id.clone(),
+                sort_order: 2,
+            }])
+            .expect("noop reorder");
+        assert_eq!(by_id(&a.id), 2);
     }
 
     #[test]
@@ -1913,6 +2032,8 @@ mod tests {
             sidebar_zoom: 1.0,
             outline_zoom: 1.0,
             code_wrap: true,
+            note_sort_mode: "manual".into(),
+            category_order: vec!["工作".into(), "生活".into()],
             live_full_render_max_lines: 2000,
             surface_width: None,
             surface_height: None,

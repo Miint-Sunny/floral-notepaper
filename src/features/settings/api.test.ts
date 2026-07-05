@@ -63,6 +63,8 @@ describe("settings api", () => {
       sidebarZoom: 1,
       outlineZoom: 1,
       codeWrap: true,
+      noteSortMode: "time",
+      categoryOrder: [],
       liveFullRenderMaxLines: 2000,
       openAtCursor: true,
     };
@@ -109,6 +111,8 @@ describe("settings api", () => {
       sidebarZoom: 1,
       outlineZoom: 1,
       codeWrap: true,
+      noteSortMode: "time",
+      categoryOrder: [],
       liveFullRenderMaxLines: 2000,
       openAtCursor: true,
     };

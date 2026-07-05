@@ -47,6 +47,11 @@ export function moveNoteCategory(id: string, category: string): Promise<NoteMeta
   return invoke("notes_move_category", { id, category });
 }
 
+/** manual 排序：批量写回 sortOrder（一次拖拽重排 = 一次调用）。 */
+export function reorderNotes(orders: Array<{ id: string; sortOrder: number }>): Promise<void> {
+  return invoke("notes_reorder", { orders });
+}
+
 export function listCategories(): Promise<string[]> {
   return invoke("categories_list");
 }

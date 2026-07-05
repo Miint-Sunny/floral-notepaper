@@ -5,7 +5,9 @@ pub mod services;
 pub mod updater;
 
 use locales::Locale;
-use services::notes::{default_store, AppConfig, AppError, Note, NoteMetadata, SaveNoteRequest};
+use services::notes::{
+    default_store, AppConfig, AppError, Note, NoteMetadata, NoteOrder, SaveNoteRequest,
+};
 use std::{env, fs, io::Write, path::PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -141,6 +143,13 @@ fn notes_move_category(
     let result = default_store()?.move_note_to_category(&id, &category)?;
     let _ = app.emit("notes-changed", ());
     Ok(result)
+}
+
+#[tauri::command]
+fn notes_reorder(app: AppHandle, orders: Vec<NoteOrder>) -> Result<(), AppError> {
+    default_store()?.reorder_notes(&orders)?;
+    let _ = app.emit("notes-changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -462,6 +471,7 @@ pub fn run() {
             notes_import_markdown,
             notes_export_markdown,
             notes_move_category,
+            notes_reorder,
             read_external_file,
             save_external_file,
             get_file_modified_time,
