@@ -498,13 +498,19 @@
       "tileSaveReturnsToPin": "Switch back to the tile after a manual save (off by default)",
       "openAtCursor": "The quick window opens near the cursor when summoned by shortcut",
       "codeWrap": "Wrap long code lines in preview/live; off = horizontal scroll",
-      "liveFullRender": "Notes with ≤ this many lines render fully, eliminating the Live-mode click-jump; larger notes virtualize to stay smooth. Auto-backs-off on lag."
+      "liveFullRender": "Notes with ≤ this many lines render fully, eliminating the Live-mode click-jump; larger notes virtualize to stay smooth. Auto-backs-off on lag.",
+      "noteSort": "Manual = drag to reorder notes and categories in the sidebar; switching seeds from the current order"
     },
     "codeWrap": "Code block wrapping",
     "liveFullRender": "Full-render limit (kills click-jump)",
     "liveFullRenderUnit": " lines",
     "sidebarZoom": "Sidebar zoom",
-    "outlineZoom": "Outline zoom"
+    "outlineZoom": "Outline zoom",
+    "noteSort": {
+      "label": "Note Sorting",
+      "time": "By Time",
+      "manual": "Manual"
+    }
   },
   "tile": {
     "empty": "Empty"

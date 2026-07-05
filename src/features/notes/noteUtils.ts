@@ -51,9 +51,19 @@ export interface CategoryGroup {
   latestUpdatedAt: string;
 }
 
+/** 全局排序模式（AppConfig.noteSortMode）：time＝updatedAt 倒序（现状）；manual＝
+ *  笔记按 sortOrder 升序、分类按 categoryOrder 给定顺序（未列出的排最后）。 */
+export interface NoteSortOptions {
+  mode: "time" | "manual";
+  categoryOrder?: string[];
+}
+
+const TIME_SORT: NoteSortOptions = { mode: "time" };
+
 export function groupNotesByCategory(
   notes: NoteMetadata[],
   allCategories: string[] = [],
+  sort: NoteSortOptions = TIME_SORT,
 ): CategoryGroup[] {
   const groups = new Map<string, NoteMetadata[]>();
 
@@ -71,9 +81,17 @@ export function groupNotesByCategory(
     }
   }
 
+  const manual = sort.mode === "manual";
   const result: CategoryGroup[] = [];
   for (const [category, categoryNotes] of groups) {
-    categoryNotes.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if (manual) {
+      // sortOrder 升序；同序（未 seed 的 0）退回时间倒序，行为与 time 模式连续。
+      categoryNotes.sort(
+        (a, b) => a.sortOrder - b.sortOrder || b.updatedAt.localeCompare(a.updatedAt),
+      );
+    } else {
+      categoryNotes.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    }
     result.push({
       category,
       notes: categoryNotes,
@@ -81,14 +99,28 @@ export function groupNotesByCategory(
     });
   }
 
-  result.sort((a, b) => {
-    if (!a.category) return 1;
-    if (!b.category) return -1;
+  const timeCompare = (a: CategoryGroup, b: CategoryGroup): number => {
     const aEmpty = a.notes.length === 0;
     const bEmpty = b.notes.length === 0;
     if (aEmpty && !bEmpty) return -1;
     if (!aEmpty && bEmpty) return 1;
     return a.category.localeCompare(b.category);
+  };
+  const orderIndex = (category: string): number => {
+    const idx = (sort.categoryOrder ?? []).indexOf(category);
+    return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
+  };
+  result.sort((a, b) => {
+    // 未分类恒排最后（两种模式一致）。
+    if (!a.category) return 1;
+    if (!b.category) return -1;
+    if (manual) {
+      const ai = orderIndex(a.category);
+      const bi = orderIndex(b.category);
+      if (ai !== bi) return ai - bi;
+      // 都未列出（或并列）：退回 time 模式的比较，保持行为连续。
+    }
+    return timeCompare(a, b);
   });
   return result;
 }

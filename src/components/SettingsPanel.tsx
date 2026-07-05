@@ -49,6 +49,13 @@ export function SettingsPanel({ config, onChange, onMigrateDataDir, onClose }: S
     ],
     [t],
   );
+  const noteSortOptions = useMemo<Array<{ value: "time" | "manual"; label: string }>>(
+    () => [
+      { value: "time", label: t("settings.noteSort.time", { defaultValue: "按时间" }) },
+      { value: "manual", label: t("settings.noteSort.manual", { defaultValue: "手动" }) },
+    ],
+    [t],
+  );
   const themeOptions = useMemo<Array<{ value: ThemeOption; label: string }>>(
     () => [
       { value: "light", label: t("settings.theme.light", { defaultValue: "浅色" }) },
@@ -152,6 +159,21 @@ export function SettingsPanel({ config, onChange, onMigrateDataDir, onClose }: S
               value={config.locale}
               onChange={(value) => setConfigValue("locale", value)}
             />
+          </div>
+          <div className="space-y-1.5">
+            <label className="block text-[11px] font-body text-ink-faint">
+              {t("settings.noteSort.label", { defaultValue: "笔记排序" })}
+            </label>
+            <SlidingButtonGroup
+              options={noteSortOptions}
+              value={config.noteSortMode ?? "time"}
+              onChange={(value) => setConfigValue("noteSortMode", value)}
+            />
+            <FieldCaption>
+              {t("settings.caption.noteSort", {
+                defaultValue: "手动＝在边栏拖拽排序笔记与分类；切换时以当前顺序为起点",
+              })}
+            </FieldCaption>
           </div>
           <LabeledRange
             label={t("settings.sidebarZoom", { defaultValue: "边栏缩放" })}

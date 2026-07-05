@@ -64,6 +64,7 @@ import {
   moveNoteCategory,
   readExternalFile,
   renameCategory,
+  reorderNotes,
   saveExternalFile,
   updateNote,
 } from "../features/notes/api";
@@ -653,9 +654,15 @@ export function MainWindow({
 
   const filteredNotes = useMemo(() => filterNotes(notes, searchQuery), [notes, searchQuery]);
 
+  const noteSortMode = settingsConfig?.noteSortMode ?? "time";
+  const categoryOrder = settingsConfig?.categoryOrder;
   const categoryGroups = useMemo(
-    () => groupNotesByCategory(filteredNotes, categories),
-    [filteredNotes, categories],
+    () =>
+      groupNotesByCategory(filteredNotes, categories, {
+        mode: noteSortMode,
+        categoryOrder,
+      }),
+    [filteredNotes, categories, noteSortMode, categoryOrder],
   );
 
   const lineCount = useMemo(() => content.split("\n").length, [content]);
@@ -737,9 +744,11 @@ export function MainWindow({
   );
 
   const replaceNoteMetadata = useCallback((note: Note) => {
-    const metadata = metadataFromNote(note);
     setNotes((current) => {
-      const exists = current.some((item) => item.id === metadata.id);
+      // Note 不携带 sortOrder（后端只在 NoteMetadata 上有）——从旧列表项透传，保住 manual 序号。
+      const prev = current.find((item) => item.id === note.id);
+      const metadata = metadataFromNote(note, prev?.sortOrder ?? 0);
+      const exists = prev !== undefined;
       const next = exists
         ? current.map((item) => (item.id === metadata.id ? metadata : item))
         : [metadata, ...current];
@@ -1430,6 +1439,16 @@ export function MainWindow({
     try {
       const note = await createNote({ title: "", content: "", category });
       replaceNoteMetadata(note);
+      // manual 排序：新建追加到全局末尾（max+1）——后端默认 sortOrder=0 会把新笔记顶到最前。
+      if (noteSortMode === "manual") {
+        const nextOrder = notes.reduce((max, item) => Math.max(max, item.sortOrder), 0) + 1;
+        setNotes((current) =>
+          current.map((item) => (item.id === note.id ? { ...item, sortOrder: nextOrder } : item)),
+        );
+        void reorderNotes([{ id: note.id, sortOrder: nextOrder }]).catch((error) =>
+          showToast(getErrorMessage(error)),
+        );
+      }
       applyNote(note);
       setActiveCategory(category);
     } catch (error) {
@@ -1539,11 +1558,39 @@ export function MainWindow({
 
   const handleSettingsChange = useCallback(
     (nextConfig: AppConfig) => {
-      setSettingsConfig(nextConfig);
-      void emit("config-changed", nextConfig);
-      persistSettings(nextConfig);
+      let outgoing = nextConfig;
+      // 切到手动排序：以当前（未过滤、时间序的）可见顺序为起点 seed —— sortOrder 全量编号
+      // 写回后端，categoryOrder 记录当前分类顺序。之后的顺序变化都来自拖拽。
+      const prevMode = settingsConfig?.noteSortMode ?? "time";
+      if (nextConfig.noteSortMode === "manual" && prevMode !== "manual") {
+        const groups = groupNotesByCategory(notes, categories);
+        const orders: Array<{ id: string; sortOrder: number }> = [];
+        let seq = 1;
+        for (const group of groups) {
+          for (const item of group.notes) {
+            orders.push({ id: item.id, sortOrder: seq });
+            seq += 1;
+          }
+        }
+        const orderById = new Map(orders.map((o) => [o.id, o.sortOrder]));
+        setNotes((current) =>
+          current.map((item) =>
+            orderById.has(item.id) ? { ...item, sortOrder: orderById.get(item.id)! } : item,
+          ),
+        );
+        if (orders.length > 0) {
+          void reorderNotes(orders).catch((error) => showToast(getErrorMessage(error)));
+        }
+        outgoing = {
+          ...nextConfig,
+          categoryOrder: groups.map((g) => g.category).filter((c) => c !== ""),
+        };
+      }
+      setSettingsConfig(outgoing);
+      void emit("config-changed", outgoing);
+      persistSettings(outgoing);
     },
-    [persistSettings],
+    [persistSettings, settingsConfig?.noteSortMode, notes, categories],
   );
 
   // 备注：Ctrl+= / Ctrl+- 缩放编辑器字号，和浏览器缩放行为保持一致。
