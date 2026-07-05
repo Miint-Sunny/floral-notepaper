@@ -65,6 +65,7 @@ describe("settings api", () => {
       codeWrap: true,
       noteSortMode: "time",
       categoryOrder: [],
+      externalFiles: [],
       liveFullRenderMaxLines: 2000,
       openAtCursor: true,
     };
@@ -113,6 +114,7 @@ describe("settings api", () => {
       codeWrap: true,
       noteSortMode: "time",
       categoryOrder: [],
+      externalFiles: [],
       liveFullRenderMaxLines: 2000,
       openAtCursor: true,
     };

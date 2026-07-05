@@ -43,6 +43,8 @@ export interface AppConfig {
   noteSortMode: "time" | "manual";
   /** manual 模式下分类的显示顺序；未列出的排最后。 */
   categoryOrder: string[];
+  /** 「最近外部文件」路径列表（按显示顺序），重启恢复。 */
+  externalFiles: string[];
   liveFullRenderMaxLines: number;
   surfaceWidth?: number;
   surfaceHeight?: number;

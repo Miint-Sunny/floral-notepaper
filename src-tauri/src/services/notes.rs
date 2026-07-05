@@ -111,6 +111,10 @@ pub struct AppConfig {
     // manual 模式下分类的显示顺序；未列出的分类排在已列出之后（按名称序兜底）。
     #[serde(default)]
     pub category_order: Vec<String>,
+    // 「最近外部文件」：外部文件列表按顺序持久化（路径）。重启时前端校验存在性，
+    // 失效路径（被移动/删除）丢弃并写回清理过的列表。
+    #[serde(default)]
+    pub external_files: Vec<String>,
     /// 即时模式：行数 ≤ 此值的文档整篇全渲染（关掉 CM6 虚拟化 → 无屏外估算 → 无点击弹射）；
     /// 超过则正常虚拟化。可被设置调整、被"渲染过慢"熔断自动降档。
     #[serde(default = "default_live_full_render_max_lines")]
@@ -1173,6 +1177,7 @@ impl NoteStore {
             code_wrap: true,
             note_sort_mode: default_note_sort_mode(),
             category_order: Vec::new(),
+            external_files: Vec::new(),
             live_full_render_max_lines: 2000,
             surface_width: None,
             surface_height: None,
@@ -2034,6 +2039,7 @@ mod tests {
             code_wrap: true,
             note_sort_mode: "manual".into(),
             category_order: vec!["工作".into(), "生活".into()],
+            external_files: vec!["/tmp/外部.md".into()],
             live_full_render_max_lines: 2000,
             surface_width: None,
             surface_height: None,

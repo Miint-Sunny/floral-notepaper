@@ -382,6 +382,9 @@ export function MainWindow({
   const { t } = useTranslation();
   const [notes, setNotes] = useState<NoteMetadata[]>([]);
   const [externalFiles, setExternalFiles] = useState<ExternalFile[]>([]);
+  // 外部文件列表持久化：bootstrap 恢复完成前不许同步写回（初始空列表会把配置里的
+  // 已存列表冲掉）。恢复后每次增删/重排都经下面的 effect 静默落盘。
+  const externalFilesRestoredRef = useRef(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<ViewMode>(
@@ -867,6 +870,24 @@ export function MainWindow({
         setNotes(loadedNotes);
         setCategories(loadedCategories);
         setCollapsedCategories(new Set(loadedCategories));
+        // 恢复「最近外部文件」列表（持久化在配置里，按保存顺序）。只校验存在性
+        // （getFileModifiedTime），不读内容——内容在点选时才加载。失效路径（被移动/
+        // 删除）静默丢弃，随后的同步 effect 会把清理后的列表写回配置。
+        const savedExternal = loadedConfig.externalFiles ?? [];
+        if (savedExternal.length > 0) {
+          const checks = await Promise.allSettled(
+            savedExternal.map((path) => getFileModifiedTime(path)),
+          );
+          if (cancelled) return;
+          const entries = savedExternal
+            .filter((_, index) => checks[index].status === "fulfilled")
+            .map((filePath) => {
+              const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
+              return { id: filePath, title: fileName.replace(/\.(md|txt)$/i, ""), filePath };
+            });
+          if (entries.length > 0) setExternalFiles(entries);
+        }
+        externalFilesRestoredRef.current = true;
         if (loadedNotes[0]) {
           const note = await getNote(loadedNotes[0].id);
           if (!cancelled) applyNote(note);
@@ -1528,6 +1549,13 @@ export function MainWindow({
       return next;
     });
   }, []);
+
+  // 「最近外部文件」持久化：列表（增/删/拖拽重排）变化即把路径序列静默写进配置。
+  // bootstrap 恢复前被 ref 拦住，避免初始空列表把配置里的已存列表冲掉。
+  useEffect(() => {
+    if (!externalFilesRestoredRef.current) return;
+    persistUiState({ externalFiles: externalFiles.map((f) => f.filePath) });
+  }, [externalFiles, persistUiState]);
 
   const persistSettings = useCallback(
     (nextConfig: AppConfig) => {
