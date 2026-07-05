@@ -1346,16 +1346,26 @@ export class HtmlBlockWidget extends WidgetType {
     readonly from: number,
     readonly resolveImageSrc: (src: string) => string,
     readonly resizable: boolean,
+    readonly lineHeightPx: number,
   ) {
     super();
   }
   eq(other: HtmlBlockWidget) {
     return (
-      other.source === this.source && other.from === this.from && other.resizable === this.resizable
+      other.source === this.source &&
+      other.from === this.from &&
+      other.resizable === this.resizable &&
+      other.lineHeightPx === this.lineHeightPx
     );
   }
   get estimatedHeight() {
-    return imgOnlyHtmlEstimatedHeight(this.source, this.resolveImageSrc);
+    const imgOnly = imgOnlyHtmlEstimatedHeight(this.source, this.resolveImageSrc);
+    if (imgOnly > 0) return imgOnly;
+    // Crude seed for arbitrary rendered HTML (a <table> block etc.): one rendered line per source
+    // line. Without it the whole block is estimated at ONE line height — the same off-screen
+    // under-estimate class as the click-teleport family (task #8 principle).
+    const lines = this.source.split("\n").filter((l) => l.trim().length > 0).length;
+    return Math.max(1, lines) * this.lineHeightPx;
   }
   toDOM(view: EditorView) {
     const wrap = document.createElement("div");

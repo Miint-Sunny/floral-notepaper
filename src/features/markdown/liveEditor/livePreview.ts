@@ -256,6 +256,7 @@ function buildDecorations(state: EditorState, options: LivePreviewOptions): Deco
                   lineFrom,
                   options.resolveImageSrc,
                   !options.readOnly,
+                  options.editorLineHeight ?? 24,
                 ),
                 block: true,
               }).range(lineFrom, lineTo),

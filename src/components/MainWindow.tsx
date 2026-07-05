@@ -387,6 +387,11 @@ export function MainWindow({
   const [viewMode, setViewMode] = useState<ViewMode>(
     normalizeViewMode(initialConfig?.defaultViewMode ?? "split"),
   );
+  // 上一次生效的「默认视图」设置。persistSettings 只在这个值真的变了时才切当前视图——
+  // 否则改任何设置（缩放/开关/拖分类）都会把当前视图弹回默认（老 wart，Tier 2 候选已修）。
+  const lastDefaultViewModeRef = useRef<ViewMode>(
+    normalizeViewMode(initialConfig?.defaultViewMode ?? "split"),
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     initialConfig?.sidebarCollapsed ?? false,
   );
@@ -853,6 +858,7 @@ export function MainWindow({
         setSettingsConfig(loadedConfig);
         setSavedDataDir(loadedConfig.dataDir);
         setViewMode(normalizeViewMode(loadedConfig.defaultViewMode));
+        lastDefaultViewModeRef.current = normalizeViewMode(loadedConfig.defaultViewMode);
         // 从配置恢复 UI 布局状态（边栏/大纲 开合+宽度）。
         setSidebarCollapsed(loadedConfig.sidebarCollapsed ?? false);
         setSidebarWidth(loadedConfig.sidebarWidth ?? 280);
@@ -1472,6 +1478,7 @@ export function MainWindow({
       setSettingsConfig(config);
       setSavedDataDir(config.dataDir);
       setViewMode(normalizeViewMode(config.defaultViewMode));
+      lastDefaultViewModeRef.current = normalizeViewMode(config.defaultViewMode);
     } catch (error) {
       showToast(getErrorMessage(error));
     }
@@ -1538,7 +1545,13 @@ export function MainWindow({
           const savedConfig = await saveConfig(normalizedConfig);
           setSettingsConfig(savedConfig);
           setSavedDataDir(savedConfig.dataDir);
-          setViewMode(normalizeViewMode(savedConfig.defaultViewMode));
+          // 只有「默认视图」这项设置真的变了才切换当前视图；其它设置改动不再把
+          // 当前视图弹回默认（既有 wart：连拖个缩放滑块都会弹视图）。
+          const nextDefaultView = normalizeViewMode(savedConfig.defaultViewMode);
+          if (lastDefaultViewModeRef.current !== nextDefaultView) {
+            lastDefaultViewModeRef.current = nextDefaultView;
+            setViewMode(nextDefaultView);
+          }
 
           if (savedConfig.dataDir !== previousDataDir) {
             const loadedNotes = await refreshNotes();
@@ -1843,23 +1856,8 @@ export function MainWindow({
 
   // ---- manual 排序：拖拽重排（仅 noteSortMode === "manual" 时接线）----
 
-  /** 笔记拖到另一条笔记上：同分类＝插到目标前重排；跨分类＝移动到目标所在分类。 */
-  const handleReorderNote = (draggedId: string, targetId: string) => {
-    if (!draggedId || draggedId === targetId) return;
-    const dragged = notes.find((n) => n.id === draggedId);
-    const target = notes.find((n) => n.id === targetId);
-    if (!dragged || !target) return;
-    if ((dragged.category || "") !== (target.category || "")) {
-      void handleMoveNote(draggedId, target.category || "");
-      return;
-    }
-    // sortOrder 只在组内比较（groupNotesByCategory 按分类分组后排序），组内 1..n 重编号即可。
-    const group = categoryGroups.find((g) => (g.category || "") === (dragged.category || ""));
-    if (!group) return;
-    const ids = group.notes.map((n) => n.id).filter((id) => id !== draggedId);
-    const insertAt = ids.indexOf(targetId);
-    if (insertAt === -1) return;
-    ids.splice(insertAt, 0, draggedId);
+  /** 组内按给定 id 顺序 1..n 重编号并落盘（sortOrder 只在组内比较，跨组撞号无害）。 */
+  const applyGroupOrder = (ids: string[]) => {
     const orders = ids.map((id, index) => ({ id, sortOrder: index + 1 }));
     const orderById = new Map(orders.map((o) => [o.id, o.sortOrder]));
     setNotes((current) =>
@@ -1868,6 +1866,56 @@ export function MainWindow({
       ),
     );
     void reorderNotes(orders).catch((error) => showToast(getErrorMessage(error)));
+  };
+
+  /** 笔记拖到另一条笔记上：同分类＝插到目标前重排；跨分类＝移动到目标所在分类（manual 下落到末尾）。 */
+  const handleReorderNote = (draggedId: string, targetId: string) => {
+    if (!draggedId || draggedId === targetId) return;
+    const dragged = notes.find((n) => n.id === draggedId);
+    const target = notes.find((n) => n.id === targetId);
+    if (!dragged || !target) return;
+    if ((dragged.category || "") !== (target.category || "")) {
+      void handleDropNoteOnCategory(draggedId, target.category || "");
+      return;
+    }
+    const group = categoryGroups.find((g) => (g.category || "") === (dragged.category || ""));
+    if (!group) return;
+    const ids = group.notes.map((n) => n.id).filter((id) => id !== draggedId);
+    const insertAt = ids.indexOf(targetId);
+    if (insertAt === -1) return;
+    ids.splice(insertAt, 0, draggedId);
+    applyGroupOrder(ids);
+  };
+
+  /** 笔记拖到分类（标题/容器空白处）上：跨分类＝移动（manual 下追加到该分类末尾）；
+   *  同分类 + manual＝挪到组尾（这是「拖到末尾」的落点——拖到某条笔记上是插到它前面）。 */
+  const handleDropNoteOnCategory = async (draggedId: string, category: string) => {
+    const dragged = notes.find((n) => n.id === draggedId);
+    if (!dragged) return;
+    const sameCategory = (dragged.category || "") === (category || "");
+    if (sameCategory) {
+      if (noteSortMode !== "manual") return; // time 模式：同分类拖回容器＝原有 no-op
+      const group = categoryGroups.find((g) => (g.category || "") === (category || ""));
+      if (!group) return;
+      const ids = group.notes.map((n) => n.id).filter((id) => id !== draggedId);
+      ids.push(draggedId);
+      applyGroupOrder(ids);
+      return;
+    }
+    // 跨分类：先记目标组当前最大序号，移动后（manual）追加到末尾，落点可预期。
+    const targetMax = notes
+      .filter((n) => (n.category || "") === (category || ""))
+      .reduce((max, n) => Math.max(max, n.sortOrder), 0);
+    await handleMoveNote(draggedId, category);
+    if (noteSortMode === "manual") {
+      const order = targetMax + 1;
+      setNotes((current) =>
+        current.map((item) => (item.id === draggedId ? { ...item, sortOrder: order } : item)),
+      );
+      void reorderNotes([{ id: draggedId, sortOrder: order }]).catch((error) =>
+        showToast(getErrorMessage(error)),
+      );
+    }
   };
 
   /** 分类标题拖到另一分类标题上：按当前可见顺序把 dragged 插到 target 前，写回 categoryOrder。
@@ -2970,7 +3018,7 @@ export function MainWindow({
                               return;
                             }
                             const noteId = e.dataTransfer.getData("text/plain");
-                            if (noteId) void handleMoveNote(noteId, "");
+                            if (noteId) void handleDropNoteOnCategory(noteId, "");
                           }}
                         >
                           {group.notes.map((note) => {
@@ -3113,7 +3161,7 @@ export function MainWindow({
                               return;
                             }
                             const noteId = e.dataTransfer.getData("text/plain");
-                            if (noteId) void handleMoveNote(noteId, group.category);
+                            if (noteId) void handleDropNoteOnCategory(noteId, group.category);
                           }}
                         >
                           <svg
@@ -3191,7 +3239,7 @@ export function MainWindow({
                                 return;
                               }
                               const noteId = e.dataTransfer.getData("text/plain");
-                              if (noteId) void handleMoveNote(noteId, group.category);
+                              if (noteId) void handleDropNoteOnCategory(noteId, group.category);
                             }}
                           >
                             {group.notes.length === 0 ? (
