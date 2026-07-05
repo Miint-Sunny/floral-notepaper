@@ -134,7 +134,8 @@
       "clearSearch": "清除搜尋",
       "importMarkdown": "匯入 Markdown",
       "newNote": "新增筆記",
-      "searchPlaceholder": "搜尋筆記…"
+      "searchPlaceholder": "搜尋筆記…",
+      "externalCopied": "已複製為筆記"
     },
     "outline": {
       "title": "大綱",

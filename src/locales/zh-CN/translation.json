@@ -134,7 +134,8 @@
       "clearSearch": "清空搜索",
       "importMarkdown": "导入 Markdown",
       "newNote": "新建笔记",
-      "searchPlaceholder": "搜索笔记…"
+      "searchPlaceholder": "搜索笔记…",
+      "externalCopied": "已复制为笔记"
     },
     "outline": {
       "title": "大纲",

@@ -1841,6 +1841,61 @@ export function MainWindow({
     }
   };
 
+  // ---- manual 排序：拖拽重排（仅 noteSortMode === "manual" 时接线）----
+
+  /** 笔记拖到另一条笔记上：同分类＝插到目标前重排；跨分类＝移动到目标所在分类。 */
+  const handleReorderNote = (draggedId: string, targetId: string) => {
+    if (!draggedId || draggedId === targetId) return;
+    const dragged = notes.find((n) => n.id === draggedId);
+    const target = notes.find((n) => n.id === targetId);
+    if (!dragged || !target) return;
+    if ((dragged.category || "") !== (target.category || "")) {
+      void handleMoveNote(draggedId, target.category || "");
+      return;
+    }
+    // sortOrder 只在组内比较（groupNotesByCategory 按分类分组后排序），组内 1..n 重编号即可。
+    const group = categoryGroups.find((g) => (g.category || "") === (dragged.category || ""));
+    if (!group) return;
+    const ids = group.notes.map((n) => n.id).filter((id) => id !== draggedId);
+    const insertAt = ids.indexOf(targetId);
+    if (insertAt === -1) return;
+    ids.splice(insertAt, 0, draggedId);
+    const orders = ids.map((id, index) => ({ id, sortOrder: index + 1 }));
+    const orderById = new Map(orders.map((o) => [o.id, o.sortOrder]));
+    setNotes((current) =>
+      current.map((item) =>
+        orderById.has(item.id) ? { ...item, sortOrder: orderById.get(item.id)! } : item,
+      ),
+    );
+    void reorderNotes(orders).catch((error) => showToast(getErrorMessage(error)));
+  };
+
+  /** 分类标题拖到另一分类标题上：按当前可见顺序把 dragged 插到 target 前，写回 categoryOrder。
+   *  走 persistUiState（静默 saveConfig）——persistSettings 会把当前视图重置回默认（既有 wart），
+   *  拖个分类不该弹视图。 */
+  const handleReorderCategory = (dragged: string, target: string) => {
+    if (!dragged || !target || dragged === target) return;
+    const current = categoryGroups.map((g) => g.category).filter(Boolean);
+    if (!current.includes(dragged) || !current.includes(target)) return;
+    const nextOrder = current.filter((c) => c !== dragged);
+    nextOrder.splice(nextOrder.indexOf(target), 0, dragged);
+    persistUiState({ categoryOrder: nextOrder });
+  };
+
+  /** 外部文件拖进分类＝复制成一篇笔记（外部列表不动）。与排序模式无关，始终可用。 */
+  const handleCopyExternalToCategory = async (externalId: string, category: string) => {
+    const file = externalFiles.find((f) => f.id === externalId);
+    if (!file) return;
+    try {
+      const content = await readExternalFile(file.filePath);
+      const note = await createNote({ title: file.title, content, category });
+      replaceNoteMetadata(note);
+      showToast(t("main.sidebar.externalCopied", { defaultValue: "已复制为笔记" }));
+    } catch (error) {
+      showToast(getErrorMessage(error));
+    }
+  };
+
   const handleCreateCategory = async () => {
     const name = categoryInputValue.trim();
     if (!name) {
@@ -2907,6 +2962,13 @@ export function MainWindow({
                           onDrop={(e) => {
                             e.preventDefault();
                             setDragOverCategory(null);
+                            const externalId = e.dataTransfer.getData(
+                              "application/x-floral-external",
+                            );
+                            if (externalId) {
+                              void handleCopyExternalToCategory(externalId, "");
+                              return;
+                            }
                             const noteId = e.dataTransfer.getData("text/plain");
                             if (noteId) void handleMoveNote(noteId, "");
                           }}
@@ -2921,6 +2983,27 @@ export function MainWindow({
                                 onDragStart={(e) => {
                                   e.dataTransfer.setData("text/plain", note.id);
                                   e.dataTransfer.effectAllowed = "move";
+                                }}
+                                onDragOver={(e) => {
+                                  // manual：笔记行是重排落点；stop 防分类容器同时按「移动」处理。
+                                  if (
+                                    noteSortMode !== "manual" ||
+                                    !e.dataTransfer.types.includes("text/plain")
+                                  ) {
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  e.dataTransfer.dropEffect = "move";
+                                }}
+                                onDrop={(e) => {
+                                  if (noteSortMode !== "manual") return;
+                                  const draggedId = e.dataTransfer.getData("text/plain");
+                                  if (!draggedId) return;
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setDragOverCategory(null);
+                                  handleReorderNote(draggedId, note.id);
                                 }}
                                 onClick={() => void handleSelectNote(note.id)}
                                 onContextMenu={(event) => handleOpenNoteMenu(event, note.id)}
@@ -2987,6 +3070,14 @@ export function MainWindow({
                                 : "bg-bamboo/8 border border-bamboo/15 rounded-b-none"
                           }`}
                           onClick={() => toggleCategoryCollapse(group.category)}
+                          draggable={
+                            noteSortMode === "manual" && renamingCategory !== group.category
+                          }
+                          onDragStart={(e) => {
+                            // manual 模式：分类标题可拖拽重排（独立 dataTransfer 类型，不撞 text/plain）。
+                            e.dataTransfer.setData("application/x-floral-category", group.category);
+                            e.dataTransfer.effectAllowed = "move";
+                          }}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
@@ -3007,6 +3098,20 @@ export function MainWindow({
                           onDrop={(e) => {
                             e.preventDefault();
                             setDragOverCategory(null);
+                            const draggedCategory = e.dataTransfer.getData(
+                              "application/x-floral-category",
+                            );
+                            if (draggedCategory) {
+                              handleReorderCategory(draggedCategory, group.category);
+                              return;
+                            }
+                            const externalId = e.dataTransfer.getData(
+                              "application/x-floral-external",
+                            );
+                            if (externalId) {
+                              void handleCopyExternalToCategory(externalId, group.category);
+                              return;
+                            }
                             const noteId = e.dataTransfer.getData("text/plain");
                             if (noteId) void handleMoveNote(noteId, group.category);
                           }}
@@ -3078,6 +3183,13 @@ export function MainWindow({
                             onDrop={(e) => {
                               e.preventDefault();
                               setDragOverCategory(null);
+                              const externalId = e.dataTransfer.getData(
+                                "application/x-floral-external",
+                              );
+                              if (externalId) {
+                                void handleCopyExternalToCategory(externalId, group.category);
+                                return;
+                              }
                               const noteId = e.dataTransfer.getData("text/plain");
                               if (noteId) void handleMoveNote(noteId, group.category);
                             }}
@@ -3098,6 +3210,27 @@ export function MainWindow({
                                     onDragStart={(e) => {
                                       e.dataTransfer.setData("text/plain", note.id);
                                       e.dataTransfer.effectAllowed = "move";
+                                    }}
+                                    onDragOver={(e) => {
+                                      // manual：笔记行是重排落点；stop 防分类容器同时按「移动」处理。
+                                      if (
+                                        noteSortMode !== "manual" ||
+                                        !e.dataTransfer.types.includes("text/plain")
+                                      ) {
+                                        return;
+                                      }
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      e.dataTransfer.dropEffect = "move";
+                                    }}
+                                    onDrop={(e) => {
+                                      if (noteSortMode !== "manual") return;
+                                      const draggedId = e.dataTransfer.getData("text/plain");
+                                      if (!draggedId) return;
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setDragOverCategory(null);
+                                      handleReorderNote(draggedId, note.id);
                                     }}
                                     onClick={() => void handleSelectNote(note.id)}
                                     onContextMenu={(event) => handleOpenNoteMenu(event, note.id)}

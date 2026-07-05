@@ -122,7 +122,8 @@
       "clearSearch": "検索をクリア",
       "importMarkdown": "Markdownをインポート",
       "newNote": "新規ノート",
-      "searchPlaceholder": "ノートを検索..."
+      "searchPlaceholder": "ノートを検索...",
+      "externalCopied": "ノートとして複製しました"
     },
     "images": {
       "cleanUnused": "未使用の画像をクリーンアップ",

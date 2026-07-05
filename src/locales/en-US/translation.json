@@ -134,7 +134,8 @@
       "clearSearch": "Clear search",
       "importMarkdown": "Import Markdown",
       "newNote": "New Note",
-      "searchPlaceholder": "Search notes…"
+      "searchPlaceholder": "Search notes…",
+      "externalCopied": "Copied as a note"
     },
     "outline": {
       "title": "Outline",
