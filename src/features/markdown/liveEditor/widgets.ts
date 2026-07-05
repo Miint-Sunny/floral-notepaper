@@ -451,12 +451,52 @@ function imageHeightKey(resolvedSrc: string, widthPx: number | null): string {
   return `${resolvedSrc}|${widthPx ?? "auto"}`;
 }
 
-/** Cache the rendered height once the image has loaded (lazy images off-screen simply stay unknown). */
-function trackImageHeight(img: HTMLImageElement, key: string): void {
-  img.addEventListener("load", () => {
-    const h = img.getBoundingClientRect().height;
+/**
+ * Track an image's contribution to its line's height, and — critically — tell CM6 to RE-MEASURE
+ * when the async load lands. The img loads after CM6's post-update measure has already run, and
+ * nothing else re-triggers one (CM6's ResizeObserver watches only scrollDOM, whose border-box does
+ * not change when content grows; an img load is not a DOM mutation) → without requestMeasure the
+ * height map understates the image line by the whole image height, and BOTH click resolution and
+ * ↑/↓ (which resolve real pixels against the height map) land ~one line below the target. This was
+ * the maintainer-reported "click lands on the next line / ArrowDown skips the line under the image"
+ * — pre-existing (the old bare-<img> widget never re-measured either), diagnosed via the patched
+ * CM6 dist: posAtCoords picks the line purely via the height map in this CM version.
+ *
+ * The cached value is the widget ROOT's margin-box height (not the bare img rect): the wrap's
+ * vertical margins are part of the line's real height, so an estimate without them keeps a
+ * same-sign residual skew. When a cached height exists, the img is pre-sized to it until load so
+ * the pre-load layout already matches — closing the race window entirely on revisits.
+ */
+function trackImageHeight(
+  view: EditorView,
+  img: HTMLImageElement,
+  root: HTMLElement,
+  key: string,
+): void {
+  const cached = imageHeightCache.get(key);
+  if (cached != null && cached > 0) {
+    // The cache holds the root's margin-box; the root wraps the img tightly, so pre-sizing the
+    // img to (cached − margins) reproduces the loaded layout.
+    img.style.height = `${Math.max(1, Math.round(cached - rootVerticalMargins(root)))}px`;
+  }
+  const settle = () => {
+    img.style.height = "";
+    const h = root.getBoundingClientRect().height + rootVerticalMargins(root);
     if (h > 0) imageHeightCache.set(key, h);
-  });
+    try {
+      view.requestMeasure();
+    } catch {
+      // view torn down before the load landed — nothing to re-measure
+    }
+  };
+  img.addEventListener("load", settle);
+  img.addEventListener("error", settle);
+}
+
+/** Vertical margins of the widget root (they push following lines but sit outside its rect). */
+function rootVerticalMargins(root: HTMLElement): number {
+  const cs = window.getComputedStyle(root);
+  return (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
 }
 
 /**
@@ -570,7 +610,7 @@ export class ImageWidget extends WidgetType {
     if (this.title) img.title = unescapeMarkdown(this.title);
     img.loading = "lazy";
     img.className = "cm-md-image";
-    trackImageHeight(img, imageHeightKey(resolved, null));
+    trackImageHeight(view, img, wrap, imageHeightKey(resolved, null));
     wrap.appendChild(img);
     if (this.resizable) {
       // Releasing the handle converts the markdown image into a Typora-style HTML <img> — inline
@@ -1261,7 +1301,7 @@ function wireImgOnlyHtml(
   const info = parseImgTag(source);
   const img = host.querySelector("img");
   if (!info || !img) return;
-  trackImageHeight(img, imageHeightKey(resolve(info.src), info.widthPx));
+  trackImageHeight(view, img, host, imageHeightKey(resolve(info.src), info.widthPx));
   if (!resizable) return;
   // Position the handle on the image itself, not the (possibly full-width) widget box.
   const imgWrap = document.createElement("span");
