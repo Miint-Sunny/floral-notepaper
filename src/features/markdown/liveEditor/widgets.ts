@@ -646,8 +646,15 @@ export class ImageWidget extends WidgetType {
     }
     return wrap;
   }
-  ignoreEvent() {
-    return true;
+  ignoreEvent(event: Event) {
+    // Let mousedown through to CM6: with it ignored, eventBelongsToEditor drops the event and
+    // WKWebView's NATIVE caret placement alone decides clicks on the contenteditable=false island —
+    // and with the block-level wrap it resolves lower-half hits as "after the island", landing the
+    // caret on the NEXT line (the reported mislanded image clicks). CM6's own mousedown resolves
+    // via posAtCoords (accurate now that img load re-measures) and preventDefaults the native
+    // behavior. The resize handle stops its own mousedown/pointerdown, so dragging is unaffected;
+    // all other events stay ignored as before.
+    return event.type !== "mousedown";
   }
 }
 
