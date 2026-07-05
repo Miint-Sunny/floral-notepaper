@@ -575,16 +575,35 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     view.dispatch(spec);
     // Force CM6 to fully measure the just-loaded doc NOW (synchronously) instead of next frame:
     // `view.dispatch` only schedules an async rAF measure, so until then the new doc sits with an
-    // ESTIMATED height map. The FIRST click would otherwise (a) trigger that deferred measure — a
-    // visible scroll flicker — and (b) resolve through the off-screen-estimate path of
-    // posAtCoords (imprecise → cursor snaps to the line start instead of the clicked column).
-    // Reading coordsAtPos runs readMeasured() → measure() right here, settling the viewport so the
-    // first post-switch click lands precisely with no scroll correction. Best-effort (try/catch
-    // for empty / out-of-range head). Diagnosed via a multi-agent read of the CM6 pointer path.
+    // ESTIMATED height map — the FIRST interaction would trigger that deferred measure as a visible
+    // scroll flicker. Reading coordsAtPos runs readMeasured() → measure() right here, settling the
+    // viewport. (An earlier comment blamed the first-click column drop on the imprecise posAtCoords
+    // path — REFUTED by a later dist trace: that branch requires the block to be OUTSIDE the
+    // viewport, and its fallback clamps toward the line END. The measure here is for the flicker
+    // only; the column drop is the focusing-click mechanism handled below.)
     try {
       view.coordsAtPos(view.state.selection.main.head);
     } catch {
       /* empty doc or out-of-range head — settle is best-effort */
+    }
+    // First-click column drop, the REAL mechanism (multi-agent dist trace, 2026-07-05): after a
+    // note switch the editor is unfocused (focus sits on the sidebar), so the first click is a
+    // FOCUSING click (CM6 mustFocus). CM6 computes the correct column and writes it to the native
+    // selection — but the same update reveals the clicked line (DOM rebuilt), and WKWebView's async
+    // focus commit re-normalizes the caret on that layout-dirty contenteditable to the LINE start.
+    // CM6's post-focus defense only checks the DOCUMENT start, so the line-start caret is read back
+    // and adopted into state: right line, column 0, first click only. Handing focus to the editor
+    // right after the switch removes the focusing-click window entirely. Guarded: never steal focus
+    // from an input / textarea / other editable (search box, title field, rename input). Side
+    // effect: after switching notes you can type immediately (Typora behaves the same).
+    if (!sameDoc) {
+      const active = document.activeElement as HTMLElement | null;
+      const activeIsEditable =
+        active != null &&
+        (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable);
+      if (!activeIsEditable && !view.hasFocus) {
+        view.focus();
+      }
     }
     // Circuit breaker: measure the full-render cost of the newly-loaded doc.
     reportIfSlow(value, switchStart);
