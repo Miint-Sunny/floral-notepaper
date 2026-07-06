@@ -347,7 +347,12 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
     // The table must start on its own line; add a leading newline unless we're already at line start.
     const lead = before.length > 0 && !before.endsWith("\n") ? "\n" : "";
     const table = emptyTableSource();
-    const inserted = lead + table + "\n";
+    // Blank separator after the table when non-blank content follows: GFM would otherwise absorb the
+    // next line as a table row once the source is rendered in live/preview (same fix as the live
+    // insert / exitTableBelow paths).
+    const rest = value.slice(end);
+    const trail = rest.length > 0 && !rest.startsWith("\n") ? "\n\n" : "\n";
+    const inserted = lead + table + trail;
     target.focus();
     textareaSetter?.call(target, before + inserted + value.slice(end));
     // Drop the caret inside the first (empty) header cell, just past its "| " prefix.

@@ -797,9 +797,16 @@ function exitTableBelow(
     }
     return;
   }
+  // Insert a BLANK separator line, not just one "\n". GFM (verified against @lezer/markdown) absorbs
+  // any non-blank line sitting DIRECTLY below a table body as another TableRow — so with a single
+  // newline the caret lands adjacent to the table and the first character typed there gets sucked
+  // into the table as a new row (the reported "输入中文时直接新建表格行" bug; not IME-specific, but
+  // an IME commit makes it obvious). Two newlines land the caret on a genuine paragraph separated by
+  // a blank line — exactly the correct markdown structure "table ⏎⏎ text". (The mirror exitTableAbove
+  // needs no such guard: a paragraph line immediately above a table header does not break the table.)
   view.dispatch({
-    changes: { from: after, insert: "\n" },
-    selection: { anchor: after + 1 },
+    changes: { from: after, insert: "\n\n" },
+    selection: { anchor: after + 2 },
     userEvent: "input",
   });
   view.focus();

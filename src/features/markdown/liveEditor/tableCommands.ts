@@ -194,7 +194,14 @@ export function insertTableAtCursor(view: EditorView, pos?: number): void {
   const at = pos != null ? Math.min(Math.max(pos, 0), doc.length) : view.state.selection.main.head;
   const before = at > 0 ? doc.sliceString(at - 1, at) : "";
   const lead = at > 0 && before !== "\n" ? "\n" : "";
-  const text = lead + emptyTableSource() + "\n";
+  // GFM absorbs a non-blank line sitting DIRECTLY below a table body as another TableRow (verified
+  // against @lezer/markdown; same root cause as the exitTableBelow blank-separator fix). When the
+  // table is inserted mid-document with non-blank content immediately after `at`, a single trailing
+  // "\n" would let that following line be sucked into the table — so add a blank separator unless the
+  // rest is empty or already begins with a line break.
+  const rest = doc.sliceString(at);
+  const trail = rest.length > 0 && !rest.startsWith("\n") ? "\n\n" : "\n";
+  const text = lead + emptyTableSource() + trail;
   const tableFrom = at + lead.length;
   view.dispatch({ changes: { from: at, insert: text }, userEvent: "input" });
   restoreCellFocus(view, tableFrom, -1, 0);
