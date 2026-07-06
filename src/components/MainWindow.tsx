@@ -673,6 +673,19 @@ export function MainWindow({
     [filteredNotes, categories, noteSortMode, categoryOrder],
   );
 
+  // 拖拽重排必须基于「未过滤」的全序：categoryGroups 源自 filteredNotes，搜索激活时只含可见子集。
+  // 若直接拿它重编号（applyGroupOrder 只写传入 id），被过滤隐藏的同分类笔记会保留旧 sortOrder、
+  // 与新号碰撞 → 静默损坏已落盘的手动顺序；分类顺序同理会丢掉零匹配（隐藏）分类的位置。
+  // 用 notes/categories 全量算，applyGroupOrder 便对整个分类连续重编号，无残留、无碰撞。
+  const reorderGroups = useMemo(
+    () =>
+      groupNotesByCategory(notes, categories, {
+        mode: noteSortMode,
+        categoryOrder,
+      }),
+    [notes, categories, noteSortMode, categoryOrder],
+  );
+
   const lineCount = useMemo(() => content.split("\n").length, [content]);
   const byteSize = useMemo(
     () => (TEXT_ENCODER.encode(content).length / 1024).toFixed(1),
@@ -1906,7 +1919,7 @@ export function MainWindow({
       void handleDropNoteOnCategory(draggedId, target.category || "");
       return;
     }
-    const group = categoryGroups.find((g) => (g.category || "") === (dragged.category || ""));
+    const group = reorderGroups.find((g) => (g.category || "") === (dragged.category || ""));
     if (!group) return;
     const ids = group.notes.map((n) => n.id).filter((id) => id !== draggedId);
     const insertAt = ids.indexOf(targetId);
@@ -1923,7 +1936,7 @@ export function MainWindow({
     const sameCategory = (dragged.category || "") === (category || "");
     if (sameCategory) {
       if (noteSortMode !== "manual") return; // time 模式：同分类拖回容器＝原有 no-op
-      const group = categoryGroups.find((g) => (g.category || "") === (category || ""));
+      const group = reorderGroups.find((g) => (g.category || "") === (category || ""));
       if (!group) return;
       const ids = group.notes.map((n) => n.id).filter((id) => id !== draggedId);
       ids.push(draggedId);
@@ -1951,7 +1964,7 @@ export function MainWindow({
    *  拖个分类不该弹视图。 */
   const handleReorderCategory = (dragged: string, target: string) => {
     if (!dragged || !target || dragged === target) return;
-    const current = categoryGroups.map((g) => g.category).filter(Boolean);
+    const current = reorderGroups.map((g) => g.category).filter(Boolean);
     if (!current.includes(dragged) || !current.includes(target)) return;
     const nextOrder = current.filter((c) => c !== dragged);
     nextOrder.splice(nextOrder.indexOf(target), 0, dragged);
