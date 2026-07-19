@@ -443,6 +443,12 @@ static STARTUP_FILE: Mutex<Option<String>> = Mutex::new(None);
 /// has rendered.
 static STARTUP_AUTOSHOW: AtomicBool = AtomicBool::new(false);
 
+/// Set once the frontend signals its first paint (`notify_main_window_ready`). Lets the macOS
+/// Apple-Event file-open path (`RunEvent::Opened`, upstream #337) tell a WARM open (app already
+/// running → the `open-external-file` listener is live, emit it) from a COLD start (webview not
+/// ready → stash in `STARTUP_FILE`, which the frontend pulls via `take_startup_file` on ready).
+static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuAction {
     ShowMain,
@@ -1145,10 +1151,27 @@ pub fn take_startup_file() -> Option<String> {
     STARTUP_FILE.lock().ok()?.take()
 }
 
+/// Stash a cold-start file path for the frontend to retrieve via `take_startup_file`. Used by the
+/// macOS Apple-Event open path (`RunEvent::Opened`) when the frontend is not ready yet (#337).
+pub fn set_startup_file(path: String) {
+    if let Ok(mut guard) = STARTUP_FILE.lock() {
+        *guard = Some(path);
+    }
+}
+
+/// Whether the frontend has signalled first paint — see `FRONTEND_READY`.
+pub fn frontend_ready() -> bool {
+    FRONTEND_READY.load(Ordering::SeqCst)
+}
+
 /// Called by the frontend once the main window has painted its first frame.
 /// Reveals the window if a cold-start auto-show is still pending, then clears
 /// the flag so neither a duplicate signal nor the fallback timer re-shows it.
 pub fn show_main_window_on_ready(app: &AppHandle) -> Result<(), AppError> {
+    // Mark the frontend ready BEFORE the show: by now MainWindow's `open-external-file` listener is
+    // registered (child effects run before App's ready-signal effect), so a warm Apple-Event open
+    // can safely emit instead of stashing.
+    FRONTEND_READY.store(true, Ordering::SeqCst);
     if STARTUP_AUTOSHOW.swap(false, Ordering::SeqCst) {
         show_main_window(app)?;
     }

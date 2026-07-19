@@ -514,16 +514,40 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(move |_app_handle, _event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } = _event
-            {
-                if !has_visible_windows {
-                    if let Err(error) = desktop::show_main_window(_app_handle) {
-                        eprintln!("failed to show main window on dock click: {error}");
+            match &_event {
+                tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } => {
+                    if !has_visible_windows {
+                        if let Err(error) = desktop::show_main_window(_app_handle) {
+                            eprintln!("failed to show main window on dock click: {error}");
+                        }
                     }
                 }
+                // Finder double-click / `open file.md` reaches the app as an Apple Event
+                // (RunEvent::Opened), NOT argv — so neither the argv-based STARTUP_FILE (cold start)
+                // nor the single-instance handler (warm) sees it, and the file was silently dropped
+                // (upstream #337). Route each opened file: warm (frontend ready) → emit the same
+                // `open-external-file` event the running app already listens for; cold (webview not
+                // ready) → stash in STARTUP_FILE, which the frontend pulls via take_startup_file on
+                // first paint. Mirrors the Windows cold-start fix (#137).
+                tauri::RunEvent::Opened { urls } => {
+                    for url in urls {
+                        if let Ok(path) = url.to_file_path() {
+                            let path_str = path.to_string_lossy().to_string();
+                            if desktop::frontend_ready() {
+                                let _ = _app_handle.emit("open-external-file", path_str);
+                            } else {
+                                desktop::set_startup_file(path_str);
+                            }
+                        }
+                    }
+                    if let Err(error) = desktop::show_main_window(_app_handle) {
+                        eprintln!("failed to show main window on file open: {error}");
+                    }
+                }
+                _ => {}
             }
         });
 }
