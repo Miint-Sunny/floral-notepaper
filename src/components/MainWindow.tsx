@@ -4,6 +4,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -156,6 +157,28 @@ interface CategoryMenuState {
   x: number;
   y: number;
   category: string;
+}
+
+/** Re-clamp a hand-rolled popup's open position against the REAL measured height/width, so a menu
+ *  whose height is only known after render (a note's "移动到分类" list, a category's confirm-delete
+ *  panel) never spills past the window edge (upstream #334). Bottom first, then top — a menu taller
+ *  than the viewport shows its top. Returns null when the position already fits (skip the state set,
+ *  keep it idempotent so the layout effect settles). */
+function clampMenuPos(
+  pos: { x: number; y: number },
+  rect: { width: number; height: number },
+  margin = 4,
+): { x: number; y: number } | null {
+  let { x, y } = pos;
+  if (rect.height > 0) {
+    if (y + rect.height > window.innerHeight - margin) y = window.innerHeight - rect.height - margin;
+    if (y < margin) y = margin;
+  }
+  if (rect.width > 0) {
+    if (x + rect.width > window.innerWidth - margin) x = window.innerWidth - rect.width - margin;
+    if (x < margin) x = margin;
+  }
+  return x !== pos.x || y !== pos.y ? { x, y } : null;
 }
 
 type FormatAction =
@@ -409,6 +432,7 @@ export function MainWindow({
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [noteMenu, setNoteMenu] = useState<NoteMenuState | null>(null);
+  const noteMenuRef = useRef<HTMLDivElement>(null);
   const [noteMenuClosing, setNoteMenuClosing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -458,6 +482,7 @@ export function MainWindow({
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const [categoryMenu, setCategoryMenu] = useState<CategoryMenuState | null>(null);
+  const categoryMenuRef = useRef<HTMLDivElement>(null);
   const [categoryMenuClosing, setCategoryMenuClosing] = useState(false);
   const [categoryMenuConfirmDelete, setCategoryMenuConfirmDelete] = useState(false);
   const [categoryMenuHoverSuppressed, setCategoryMenuHoverSuppressed] = useState(false);
@@ -1312,6 +1337,27 @@ export function MainWindow({
     }, 150);
     return () => window.clearTimeout(timer);
   }, [categoryMenuClosing, categoryMenu]);
+
+  // #334: the note menu's open position is clamped against a fixed 76px estimate, but its "移动到分类"
+  // mode lists every category → arbitrarily tall and spills off the bottom. Re-clamp against the real
+  // measured height once rendered; re-runs on noteMenuMode so switching into the tall mode re-fits.
+  useLayoutEffect(() => {
+    if (!noteMenu) return;
+    const el = noteMenuRef.current;
+    if (!el) return;
+    const next = clampMenuPos(noteMenu, el.getBoundingClientRect());
+    if (next) setNoteMenu((prev) => (prev ? { ...prev, ...next } : prev));
+  }, [noteMenu, noteMenuMode]);
+
+  // The category menu opens at the raw cursor position (no estimate at all) and grows with a
+  // confirm-delete panel → same overflow. Measure-clamp it too.
+  useLayoutEffect(() => {
+    if (!categoryMenu) return;
+    const el = categoryMenuRef.current;
+    if (!el) return;
+    const next = clampMenuPos(categoryMenu, el.getBoundingClientRect());
+    if (next) setCategoryMenu((prev) => (prev ? { ...prev, ...next } : prev));
+  }, [categoryMenu, categoryMenuConfirmDelete]);
 
   useEffect(() => {
     if (!categoryMenuHoverSuppressed || !categoryMenu) return;
@@ -4017,6 +4063,7 @@ export function MainWindow({
       </div>
       {noteMenu && noteMenuTarget && (
         <div
+          ref={noteMenuRef}
           className={`popup-menu fixed z-[9999] min-w-[168px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-hidden select-none ${noteMenuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
           style={{ left: noteMenu.x, top: noteMenu.y }}
           onMouseDown={(event) => event.stopPropagation()}
@@ -4079,6 +4126,7 @@ export function MainWindow({
 
       {categoryMenu && (
         <div
+          ref={categoryMenuRef}
           className={`popup-menu fixed z-[9999] min-w-[140px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-hidden select-none ${categoryMenuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
           data-hover-suppressed={categoryMenuHoverSuppressed ? "" : undefined}
           style={{ left: categoryMenu.x, top: categoryMenu.y }}
