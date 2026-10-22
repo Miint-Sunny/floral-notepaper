@@ -340,3 +340,49 @@ describe("insertTableAtCursor keeps a blank separator from following text", () =
     expect(view.state.doc.toString().endsWith("\n")).toBe(true);
   });
 });
+
+/** Simulate browser typing into a contenteditable cell: set the text (as the editor's own input
+ *  path would leave it, incl. WebKit's U+00A0 stand-ins) and fire the `input` event that drives
+ *  the commit (tableModelFromDOM → serializeTable → dispatch → updateDOM). */
+function typeInto(cell: HTMLElement, text: string) {
+  cell.focus();
+  cell.textContent = text;
+  cell.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+describe("cell whitespace survives editing (no NBSP in file, no swallowed spaces)", () => {
+  it("cell-end plain space stays in the DOM; continuing to type keeps it in the source", () => {
+    mount(TABLE);
+    const cell = cells()[0]; // header "a"
+    typeInto(cell, "c ");
+    // updateDOM must NOT reset the focused cell just because the model trims edges.
+    expect(cell.textContent).toBe("c ");
+    // The typed space is serialized (padding + the space itself).
+    expect(tableSource()).toContain("| c  |");
+    typeInto(cells()[0], "c d");
+    expect(cells()[0].textContent).toBe("c d");
+    expect(tableSource()).toContain("| c d |");
+  });
+
+  it("cell-end NBSP (WebKit's space stand-in) is normalized away — never reaches the document", () => {
+    mount(TABLE);
+    const cell = cells()[0];
+    typeInto(cell, "c\u00A0");
+    // Tolerant compare → no reset under the caret while focused …
+    expect(cell.textContent).toBe("c\u00A0");
+    // … and the commit normalized it to a plain space, so the file has no NBSP.
+    expect(view.state.doc.toString()).not.toContain("\u00A0");
+    expect(tableSource()).toContain("| c  |");
+  });
+
+  it("doubled spaces mid-cell are written as plain spaces, never NBSP", () => {
+    mount(TABLE);
+    typeInto(cells()[0], "c\u00A0 x"); // WebKit turns the first of two spaces into NBSP
+    expect(cells()[0].textContent).toBe("c\u00A0 x"); // no reset while focused
+    expect(view.state.doc.toString()).not.toContain("\u00A0");
+    expect(tableSource()).toContain("| c  x |");
+    // A plain-ASCII double space round-trips byte-for-byte.
+    typeInto(cells()[0], "c  x");
+    expect(tableSource()).toContain("| c  x |");
+  });
+});
