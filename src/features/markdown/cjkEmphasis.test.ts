@@ -255,3 +255,15 @@ describe("纯英文删除线与改动前完全一致（两侧各自对比）", (
     });
   }
 });
+
+// 单个 `~` 不算删除线：预览关掉了 singleTilde，与即时一致，中文范围写法不会被误划线。
+const singleTildeCorpus = ["需要 1~2 天，大约 3~5 人", "~单个~波浪号", "a ~one~ b"];
+
+describe("单个 `~` 两侧都不算删除线", () => {
+  for (const line of singleTildeCorpus) {
+    it(`「${line}」`, () => {
+      expect(lezerDel(line, true)).toEqual([]);
+      expect(previewDel(line)).toEqual([]);
+    });
+  }
+});
