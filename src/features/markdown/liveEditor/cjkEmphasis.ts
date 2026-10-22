@@ -15,12 +15,16 @@ import { eastAsianWidthType } from "get-east-asian-width";
  * 追加分隔符——`resolveMarkers` 靠这两个单例的身份决定 `**` 变 StrongEmphasis，必须复用。
  * 替换思路参考 SoloMD（MIT，app/src/lib/cm-cjk-emphasis.ts）；字符分类按上述规格实现。
  *
+ * 删除线（`~~删除：~~中文`）用同一套侧翼判定，见下方 `cjkFriendlyStrikethrough`；预览侧对应
+ * remark-cjk-friendly-gfm-strikethrough。
+ *
  * 与规格的已知偏差（同 SoloMD）：不追踪变体选择符序列（IVS / U+FE00–U+FE0F），只按基字符
  * 分类——仅影响紧邻变体字形两侧的强调判定，正文场景不可达。
  */
 
 const ASTERISK = 42;
 const UNDERSCORE = 95;
+const TILDE = 126;
 
 // CommonMark（以及 @lezer/markdown 内置的 Emphasis 解析器）把 Unicode P 类与 S 类都算 punctuation。
 const PUNCT_RE = /[\p{S}\p{P}]/u;
@@ -73,6 +77,19 @@ function codePointFrom(text: string, pos: number): number {
   return text.codePointAt(pos) ?? -1;
 }
 
+/** CJK 友好的侧翼判定（`*`/`_` 与 `~~` 共用）：判定里的 punctuation 一律读作「非 CJK 标点」，
+ *  并把 CJK 字符加进 2b 子句的可接受邻接上下文（规格 §6.2）。 */
+function flanking(lastCp: number, nextCp: number): { left: boolean; right: boolean } {
+  const lastSpace = isSpace(lastCp);
+  const nextSpace = isSpace(nextCp);
+  const lastNonCjkPunct = isNonCjkPunct(lastCp);
+  const nextNonCjkPunct = isNonCjkPunct(nextCp);
+  return {
+    left: !nextSpace && (!nextNonCjkPunct || lastSpace || lastNonCjkPunct || isCjk(lastCp)),
+    right: !lastSpace && (!lastNonCjkPunct || nextSpace || nextNonCjkPunct || isCjk(nextCp)),
+  };
+}
+
 export const cjkFriendlyEmphasis: MarkdownConfig = {
   parseInline: [
     {
@@ -84,16 +101,11 @@ export const cjkFriendlyEmphasis: MarkdownConfig = {
         while (cx.char(pos) === next) pos++;
         const lastCp = codePointBefore(cx.text, start - cx.offset);
         const nextCp = codePointFrom(cx.text, pos - cx.offset);
-        const lastSpace = isSpace(lastCp);
-        const nextSpace = isSpace(nextCp);
-        const lastNonCjkPunct = isNonCjkPunct(lastCp);
-        const nextNonCjkPunct = isNonCjkPunct(nextCp);
-        // 侧翼判定里的 punctuation 一律读作「非 CJK 标点」，并把 CJK 序列加进 2b 子句的
-        // 可接受邻接上下文（规格 §6.2）。
-        const leftFlanking =
-          !nextSpace && (!nextNonCjkPunct || lastSpace || lastNonCjkPunct || isCjk(lastCp));
-        const rightFlanking =
-          !lastSpace && (!lastNonCjkPunct || nextSpace || nextNonCjkPunct || isCjk(nextCp));
+        const { left, right } = flanking(lastCp, nextCp);
+        // 紧挨 `~` 的一侧照预览（micromark）处理：GFM 删除线把 `~` 注册成 attention marker，
+        // 紧邻它的那一侧直接可开/可闭——否则 `a**~~b~~**c` 预览加粗、即时不加粗。
+        const leftFlanking = left || nextCp === TILDE;
+        const rightFlanking = right || lastCp === TILDE;
         // `_` 仍拒绝词内强调（该分支用全量 punctuation，规格如此）；`*` 无此限制。
         const canOpen = leftFlanking && (next === ASTERISK || !rightFlanking || isPunct(lastCp));
         const canClose = rightFlanking && (next === ASTERISK || !leftFlanking || isPunct(nextCp));
@@ -105,6 +117,30 @@ export const cjkFriendlyEmphasis: MarkdownConfig = {
           canClose,
         );
       },
+    },
+  ],
+};
+
+// 与 @lezer/markdown 内置 GFM 删除线同形的分隔符类型（内置那个对象没有导出）。resolveMarkers
+// 按类型对象的身份配对开/闭分隔符、按 resolve/mark 的名字建节点，所以用自己的对象也得到同样的
+// Strikethrough / StrikethroughMark 节点，高亮和 livePreview 的装饰都照常生效。
+const StrikethroughDelim = { resolve: "Strikethrough", mark: "StrikethroughMark" };
+
+/** CJK 友好删除线（`~~删除：~~中文`），与强调同一规格。与内置同名 → 原位替换 GFM 的
+ *  Strikethrough 解析器；仍然只认恰好两个 `~`，和内置一致。 */
+export const cjkFriendlyStrikethrough: MarkdownConfig = {
+  parseInline: [
+    {
+      name: "Strikethrough",
+      parse(cx, next, pos) {
+        if (next !== TILDE || cx.char(pos + 1) !== TILDE || cx.char(pos + 2) === TILDE) return -1;
+        const { left, right } = flanking(
+          codePointBefore(cx.text, pos - cx.offset),
+          codePointFrom(cx.text, pos + 2 - cx.offset),
+        );
+        return cx.addDelimiter(StrikethroughDelim, pos, pos + 2, left, right);
+      },
+      after: "Emphasis",
     },
   ],
 };
