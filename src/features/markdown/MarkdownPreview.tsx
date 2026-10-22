@@ -3,6 +3,7 @@ import type { InputHTMLAttributes } from "react";
 import { useTranslation } from "react-i18next";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeSlug from "rehype-slug";
@@ -180,7 +181,9 @@ const TaskListContext = createContext<((offset: number, checked: boolean) => voi
   undefined,
 );
 
-const remarkPluginsBase = [remarkGfm, remarkAlerts];
+// CJK 友好强调（**限制：**硬链接 之类全角标点紧邻汉字的粗体/斜体）；与即时模式 lezer 侧的
+// cjkFriendlyEmphasis（liveEditor/cjkEmphasis.ts）同一规格，两侧解析保持一致。
+const remarkPluginsBase = [remarkGfm, remarkAlerts, remarkCjkFriendly];
 
 // react-markdown's defaultUrlTransform empties every scheme outside http(s)/mailto/… — which
 // kills legitimate img srcs this app must load (data: pasted images, file:, tauri asset:).
