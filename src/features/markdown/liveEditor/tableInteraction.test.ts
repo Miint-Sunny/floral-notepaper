@@ -386,3 +386,30 @@ describe("cell whitespace survives editing (no NBSP in file, no swallowed spaces
     expect(tableSource()).toContain("| c  x |");
   });
 });
+
+describe("a whole-table rewrite keeps untouched cells byte-for-byte", () => {
+  it("an NBSP already in an UNTOUCHED cell survives editing another cell", () => {
+    mount("| a | b |\n| - | - |\n| c\u00A0x | d |");
+    typeInto(cells()[0], "a2"); // edit the header only
+    const doc = view.state.doc.toString();
+    expect(doc).toContain("| a2 |");
+    expect(doc).toContain("c\u00A0x"); // the body cell was not edited → its bytes are kept
+  });
+
+  it("…even where innerText reports that NBSP as a plain space", () => {
+    mount("| a | b |\n| - | - |\n| c\u00A0x | d |");
+    const body = cells()[2];
+    Object.defineProperty(body, "innerText", {
+      get: () => (body.textContent ?? "").replace(/\u00A0/g, " "),
+    });
+    typeInto(cells()[0], "a2");
+    expect(view.state.doc.toString()).toContain("c\u00A0x");
+  });
+
+  it("the edited cell itself is still normalized", () => {
+    mount("| a | b |\n| - | - |\n| c\u00A0x | d |");
+    typeInto(cells()[2], "c\u00A0xy"); // typing in the cell that holds the NBSP
+    expect(view.state.doc.toString()).not.toContain("\u00A0");
+    expect(tableSource()).toContain("| c xy |");
+  });
+});

@@ -676,20 +676,32 @@ function normalizeCellText(text: string): string {
   return text.replace(/\u00A0/g, " ");
 }
 
-/** Read the whole editable table back from the DOM into a model. `aligns` is passed through from
- *  the current source (cells don't carry alignment text). Uses `innerText`, not `textContent`: a
- *  multi-line paste makes WebKit insert `<br>`/`<div>`, and `textContent` would flatten `a<br>b`
- *  into `ab` (silently merging two lines); `innerText` yields `a\nb`, which `escapeCell` then
- *  collapses to a space — cells are single-line, so the boundary is kept, not lost. */
-function tableModelFromDOM(wrap: HTMLElement, aligns: TableAlign[]): TableModel {
+/** Text to serialize for one cell. A cell the user did not edit reads back (NBSP-normalized)
+ *  equal to its current source text → keep that source text verbatim, so a U+00A0 the file
+ *  already has in an UNTOUCHED cell survives the whole-table rewrite; only edited cells are
+ *  normalized. Both sides are normalized before comparing, so this holds even where `innerText`
+ *  reports an NBSP as a plain space. */
+function cellTextFromDOM(cell: HTMLElement, current: string | undefined): string {
+  const typed = normalizeCellText(cell.innerText ?? "");
+  return current !== undefined && typed === normalizeCellText(current) ? current : typed;
+}
+
+/** Read the whole editable table back from the DOM into a model. `current` is the table parsed
+ *  from the current source: its aligns pass through (cells don't carry alignment text) and its
+ *  cell texts keep untouched cells byte-exact (`cellTextFromDOM`). Uses `innerText`, not
+ *  `textContent`: a multi-line paste makes WebKit insert `<br>`/`<div>`, and `textContent` would
+ *  flatten `a<br>b` into `ab` (silently merging two lines); `innerText` yields `a\nb`, which
+ *  `escapeCell` then collapses to a space — cells are single-line, so the boundary is kept. */
+function tableModelFromDOM(wrap: HTMLElement, current: TableModel): TableModel {
+  const { aligns } = current;
   const table = wrap.querySelector("table");
   if (!table) return { header: [], aligns, rows: [] };
-  const header = Array.from(table.querySelectorAll<HTMLElement>("thead th"), (c) =>
-    normalizeCellText(c.innerText ?? ""),
+  const header = Array.from(table.querySelectorAll<HTMLElement>("thead th"), (c, col) =>
+    cellTextFromDOM(c, current.header[col]),
   );
-  const rows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"), (tr) =>
-    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td) =>
-      normalizeCellText(td.innerText ?? ""),
+  const rows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"), (tr, row) =>
+    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td, col) =>
+      cellTextFromDOM(td, current.rows[row]?.[col]),
     ),
   );
   return { header, aligns, rows };
@@ -1066,25 +1078,23 @@ export class TableWidget extends WidgetType {
   /** Attach the Level B edit handlers (delegated on the wrap; input/composition bubble). */
   private wireEditing(view: EditorView, wrap: HTMLElement): void {
     let composing = false;
-    // Resolve the table's CURRENT source range + column alignments fresh on every commit/append.
-    // Aligns must NOT be captured in this closure: the "set column align" command edits only the
-    // separator row and applies via updateDOM (no rebuild → this closure keeps living), so a
-    // captured aligns would go stale and silently rewrite the alignment back to the old value on
-    // the next cell edit or add-row — corrupting the user's file.
-    const currentTable = (): { range: { from: number; to: number }; aligns: TableAlign[] } => {
+    // Resolve the table's CURRENT source range + model (column alignments, cell texts) fresh on
+    // every commit/append. The model must NOT be captured in this closure: the "set column align"
+    // command edits only the separator row and applies via updateDOM (no rebuild → this closure
+    // keeps living), so a captured aligns would go stale and silently rewrite the alignment back to
+    // the old value on the next cell edit or add-row — corrupting the user's file.
+    const currentTable = (): { range: { from: number; to: number }; model: TableModel } => {
       const range = tableRangeAt(view, view.posAtDOM(wrap)) ?? {
         from: this.from,
         to: this.from + this.source.length,
       };
-      const aligns =
-        parseTableModel(view.state.doc.sliceString(range.from, range.to))?.aligns ??
-        this.model?.aligns ??
-        [];
-      return { range, aligns };
+      const model = parseTableModel(view.state.doc.sliceString(range.from, range.to)) ??
+        this.model ?? { header: [], aligns: [], rows: [] };
+      return { range, model };
     };
     const commit = () => {
-      const { range, aligns } = currentTable();
-      const next = serializeTable(tableModelFromDOM(wrap, aligns));
+      const { range, model } = currentTable();
+      const next = serializeTable(tableModelFromDOM(wrap, model));
       // No-op guard: skip the dispatch (and its undo entry) when nothing changed.
       if (view.state.doc.sliceString(range.from, range.to) === next) return;
       // userEvent input.type → merges consecutive keystrokes into one undo step and marks the
