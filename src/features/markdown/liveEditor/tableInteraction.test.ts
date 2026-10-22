@@ -26,6 +26,25 @@ import { inTableSourceMode, tableSourceModeField } from "./tableSourceMode";
 
 const TABLE = "| a | b |\n| - | - |\n| c | d |"; // header [a,b] + 1 body row [c,d]
 
+// happy-dom fires `selectionchange` SYNCHRONOUSLY out of Selection.collapse (browsers queue it as
+// a task, per spec). With @codemirror/view 6.43.15 the native-selection write inside view.update
+// then re-enters view.update through CM6's selectionchange listener and trips its re-entrancy
+// guard ("Calls to EditorView.update are not allowed while an update is in progress") — a
+// harness-only artifact, impossible in a real browser. Re-queue the event as a task to match
+// browser timing so the harness exercises the real (async) path. (Patched on the live document's
+// own prototype — the module-scope `Document` global is NOT this document's constructor.)
+{
+  const proto = Object.getPrototypeOf(document) as Document;
+  const origDispatch = proto.dispatchEvent;
+  proto.dispatchEvent = function (event: Event): boolean {
+    if (event.type === "selectionchange") {
+      setTimeout(() => origDispatch.call(this, event), 0);
+      return true;
+    }
+    return origDispatch.call(this, event);
+  };
+}
+
 // Minimal decoration field mirroring livePreview's editable-table branch.
 const editableTableField = StateField.define<DecorationSet>({
   create: buildDeco,
