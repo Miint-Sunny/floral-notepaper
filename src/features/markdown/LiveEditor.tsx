@@ -24,7 +24,7 @@ import {
 import { markdown, markdownLanguage, markdownKeymap } from "@codemirror/lang-markdown";
 import { codeFolding } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
-import { cjkFriendlyEmphasis } from "./liveEditor/cjkEmphasis";
+import { cjkFriendlyEmphasis, cjkFriendlyStrikethrough } from "./liveEditor/cjkEmphasis";
 
 const codeFoldingExtension = codeFolding({
   placeholderDOM(_view, onclick) {
@@ -350,11 +350,12 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
           lineNumbersCompartment.current.of(showEditorLineNumbers ? lineNumbers() : []),
           activeLineCompartment.current.of(activeHighlight === "line" ? highlightActiveLine() : []),
           EditorView.lineWrapping,
-          // CJK 友好强调（**限制：**硬链接 之类；与预览的 remark-cjk-friendly 同规格）
+          // CJK 友好强调与删除线（**限制：**硬链接、~~删除：~~中文 之类；与预览的
+          // remark-cjk-friendly / remark-cjk-friendly-gfm-strikethrough 同规格）
           markdown({
             base: markdownLanguage,
             codeLanguages: languages,
-            extensions: cjkFriendlyEmphasis,
+            extensions: [cjkFriendlyEmphasis, cjkFriendlyStrikethrough],
           }),
           codeFoldingExtension,
           // Image paste/drop (parity with edit mode). Only claims the event when image files are
