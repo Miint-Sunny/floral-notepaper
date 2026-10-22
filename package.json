@@ -66,8 +66,5 @@
   "lint-staged": {
     "*.{ts,tsx,js,jsx,css,json,yml,yaml,html,md}": "oxfmt",
     "src-tauri/**/*.rs": "cargo fmt --manifest-path src-tauri/Cargo.toml --"
-  },
-  "engines": {
-    "node": ">=24.22.1 <25 || >=26.12.1"
   }
 }

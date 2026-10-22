@@ -74,7 +74,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "24.22.1"
+          node-version: "24"
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -241,7 +241,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "24.22.1"
+          node-version: "24"
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -317,7 +317,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "24.22.1"
+          node-version: "24"
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -362,7 +362,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "24.22.1"
+          node-version: "24"
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
