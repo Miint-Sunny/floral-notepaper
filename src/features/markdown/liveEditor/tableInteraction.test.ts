@@ -59,7 +59,12 @@ function mount(doc: string): EditorView {
   view = new EditorView({
     state: EditorState.create({
       doc,
-      extensions: [history(), markdown({ base: markdownLanguage }), tableSourceModeField, editableTableField],
+      extensions: [
+        history(),
+        markdown({ base: markdownLanguage }),
+        tableSourceModeField,
+        editableTableField,
+      ],
     }),
     parent,
   });
@@ -70,8 +75,10 @@ afterEach(() => view?.destroy());
 
 const wrap = () => view.contentDOM.querySelector<HTMLElement>(".cm-md-table-wrap")!;
 const cells = () => Array.from(wrap().querySelectorAll<HTMLElement>('[contenteditable="true"]'));
-const headerCells = () => Array.from(wrap().querySelectorAll<HTMLElement>('th[contenteditable="true"]'));
-const bodyCells = () => Array.from(wrap().querySelectorAll<HTMLElement>('td[contenteditable="true"]'));
+const headerCells = () =>
+  Array.from(wrap().querySelectorAll<HTMLElement>('th[contenteditable="true"]'));
+const bodyCells = () =>
+  Array.from(wrap().querySelectorAll<HTMLElement>('td[contenteditable="true"]'));
 
 function press(el: HTMLElement, key: string, opts: KeyboardEventInit = {}): void {
   el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts }));
@@ -94,9 +101,9 @@ function tableSource(): string {
 /** Whether the char at the very end of the doc parses inside a Table node (the absorption check). */
 function lastCharInTable(): boolean {
   for (
-    let n = syntaxTree(view.state).resolveInner(view.state.doc.length, -1) as ReturnType<
-      typeof syntaxTree
-    >["topNode"] | null;
+    let n = syntaxTree(view.state).resolveInner(view.state.doc.length, -1) as
+      | ReturnType<typeof syntaxTree>["topNode"]
+      | null;
     n;
     n = n.parent
   ) {
@@ -134,9 +141,9 @@ describe("Enter / Shift+Enter exits", () => {
     const inTable = (doc: string): boolean => {
       const state = EditorState.create({ doc, extensions: [markdown({ base: markdownLanguage })] });
       for (
-        let n = syntaxTree(state).resolveInner(doc.length, -1) as ReturnType<
-          typeof syntaxTree
-        >["topNode"] | null;
+        let n = syntaxTree(state).resolveInner(doc.length, -1) as
+          | ReturnType<typeof syntaxTree>["topNode"]
+          | null;
         n;
         n = n.parent
       ) {
@@ -197,7 +204,10 @@ describe("in-cell Cmd+Z / Cmd+Y routes to CM6 history", () => {
   it("Cmd+Z reverts a committed cell edit", () => {
     mount(TABLE);
     const edited = "| aX | b |\n| - | - |\n| c | d |";
-    view.dispatch({ changes: { from: 0, to: TABLE.length, insert: edited }, userEvent: "input.type" });
+    view.dispatch({
+      changes: { from: 0, to: TABLE.length, insert: edited },
+      userEvent: "input.type",
+    });
     expect(view.state.doc.toString()).toBe(edited);
     press(cells()[0], "z", { metaKey: true }); // in-cell undo (ignoreEvent=true → keymap never sees it)
     expect(view.state.doc.toString()).toBe(TABLE);
@@ -206,7 +216,10 @@ describe("in-cell Cmd+Z / Cmd+Y routes to CM6 history", () => {
   it("Cmd+Shift+Z redoes", () => {
     mount(TABLE);
     const edited = "| aX | b |\n| - | - |\n| c | d |";
-    view.dispatch({ changes: { from: 0, to: TABLE.length, insert: edited }, userEvent: "input.type" });
+    view.dispatch({
+      changes: { from: 0, to: TABLE.length, insert: edited },
+      userEvent: "input.type",
+    });
     press(cells()[0], "z", { metaKey: true });
     expect(view.state.doc.toString()).toBe(TABLE);
     press(cells()[0], "z", { metaKey: true, shiftKey: true });
