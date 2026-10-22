@@ -1,4 +1,5 @@
-import { memo, useEffect, useState, useCallback, useMemo } from "react";
+import { createContext, memo, useContext, useEffect, useState, useCallback, useMemo } from "react";
+import type { InputHTMLAttributes } from "react";
 import { useTranslation } from "react-i18next";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -7,9 +8,10 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeSlug from "rehype-slug";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import type { Components } from "react-markdown";
+import type { Components, ExtraProps } from "react-markdown";
 import remarkAlerts from "./remarkAlerts";
 import remarkImgHtml from "./remarkImgHtml";
+import rehypeTaskLists from "./rehypeTaskLists";
 import { Mermaid } from "./Mermaid";
 import { resolveMarkdownImageSrc } from "./imageSrc";
 
@@ -171,7 +173,12 @@ interface MarkdownPreviewProps {
   imageBaseDir?: string;
   /** Folder of the current external note, for resolving relative image paths. */
   noteDir?: string;
+  onContentChange?: (content: string) => void;
 }
+
+const TaskListContext = createContext<((offset: number, checked: boolean) => void) | undefined>(
+  undefined,
+);
 
 const remarkPluginsBase = [remarkGfm, remarkAlerts];
 
@@ -202,8 +209,13 @@ const sanitizeSchema = {
   },
 };
 // 基础 rehype 插件（不含 katex）。katex 在文档含公式时按需追加（见 loadKatex）。
-const rehypePluginsBase = [rehypeSlug];
-const rehypePluginsWithHtmlBase = [rehypeRaw, [rehypeSanitize, sanitizeSchema], rehypeSlug];
+const rehypePluginsBase = [rehypeSlug, rehypeTaskLists];
+const rehypePluginsWithHtmlBase = [
+  rehypeRaw,
+  [rehypeSanitize, sanitizeSchema],
+  rehypeSlug,
+  rehypeTaskLists,
+];
 
 // katex（remark-math + rehype-katex + 样式）按需动态加载：原先三者静态进 chunk，使每个预览
 // （含空/无公式笔记）都付 katex JS+CSS。改为仅当文档含 "$" 时才动态 import 其独立 chunk（promise
@@ -388,10 +400,30 @@ const staticComponents: Components = {
   td: ({ children }) => (
     <td className="px-3 py-1.5 border border-paper-deep/35 text-ink-soft">{children}</td>
   ),
-  input: ({ checked, ...props }) => (
-    <input {...props} checked={checked} disabled className="mr-1.5 accent-bamboo" />
-  ),
+  input: TaskCheckbox,
 };
+
+function TaskCheckbox({
+  node,
+  checked,
+  ...props
+}: InputHTMLAttributes<HTMLInputElement> & ExtraProps) {
+  const onToggle = useContext(TaskListContext);
+  const offset = node?.properties.dataTaskOffset;
+  const interactive = typeof offset === "number" && Boolean(onToggle);
+  return (
+    <input
+      {...props}
+      checked={checked ?? false}
+      disabled={!interactive}
+      aria-label={props["aria-label"] ?? node?.properties.dataTaskLabel?.toString()}
+      onChange={(event) => {
+        if (typeof offset === "number") onToggle?.(offset, event.target.checked);
+      }}
+      className="mr-1.5 accent-bamboo"
+    />
+  );
+}
 
 function MarkdownPreviewImpl({
   content,
@@ -400,6 +432,7 @@ function MarkdownPreviewImpl({
   codeWrap = true,
   imageBaseDir,
   noteDir,
+  onContentChange,
 }: MarkdownPreviewProps) {
   const { t } = useTranslation();
   const components = useMemo<Components>(
@@ -492,22 +525,35 @@ function MarkdownPreviewImpl({
   }, [katexPlugins, renderHtml]);
 
   return (
-    <div className="font-body markdown-selectable" style={{ fontSize: `${fontSize}px` }}>
-      {content.trim() ? (
-        <Markdown
-          remarkPlugins={remarkPlugins}
-          rehypePlugins={rehypePlugins}
-          components={components}
-          urlTransform={urlTransform}
-        >
-          {content}
-        </Markdown>
-      ) : (
-        <p className="text-ink-ghost leading-[1.9]">
-          {t("markdown.emptyHint", { defaultValue: "预览区会显示当前笔记内容" })}
-        </p>
-      )}
-    </div>
+    <TaskListContext.Provider
+      value={
+        onContentChange
+          ? (offset, checked) => {
+              if (!/^[ xX]$/.test(content[offset] ?? "")) return;
+              onContentChange(
+                content.slice(0, offset) + (checked ? "x" : " ") + content.slice(offset + 1),
+              );
+            }
+          : undefined
+      }
+    >
+      <div className="font-body markdown-selectable" style={{ fontSize: `${fontSize}px` }}>
+        {content.trim() ? (
+          <Markdown
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins}
+            components={components}
+            urlTransform={urlTransform}
+          >
+            {content}
+          </Markdown>
+        ) : (
+          <p className="text-ink-ghost leading-[1.9]">
+            {t("markdown.emptyHint", { defaultValue: "预览区会显示当前笔记内容" })}
+          </p>
+        )}
+      </div>
+    </TaskListContext.Provider>
   );
 }
 

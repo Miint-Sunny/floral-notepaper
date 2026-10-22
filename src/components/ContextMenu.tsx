@@ -9,6 +9,7 @@ import { getTileContextMenuItems } from "../features/windows/tileContextMenu";
 // Pure, CM6-free helper (safe in the eager bundle — does NOT pull the lazy editor chunk): the same
 // empty-table skeleton the live editor inserts, so edit mode and live mode stay identical.
 import { emptyTableSource } from "../features/markdown/liveEditor/tableModel";
+import { POPUP_VIEWPORT_MARGIN, useViewportPopupPosition } from "./popupPosition";
 
 interface MenuState {
   x: number;
@@ -67,7 +68,10 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
   const { t } = useTranslation();
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [menuClosing, setMenuClosing] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const { popupRef: menuRef, popupPosition: menuPosition } = useViewportPopupPosition(
+    menu,
+    menu?.type,
+  );
   /** Open flyout submenu (e.g. the table "对齐" group): keyed by the parent item's label, anchored
    *  to the parent row's rect. Rendered as a SIBLING fixed panel — the main menu container has
    *  overflow-hidden (rounded corners), a nested flyout would be clipped. */
@@ -138,19 +142,12 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       const markdownTextarea =
         target instanceof HTMLTextAreaElement && target.dataset.tabIndent === "true";
 
-      let x = event.clientX;
-      let y = event.clientY;
-      const menuWidth = 160;
-      const menuHeight = tileTarget ? 150 : tableCell ? 360 : liveEditor ? 200 : 170;
-      if (x + menuWidth > window.innerWidth) x = window.innerWidth - menuWidth - 4;
-      if (y + menuHeight > window.innerHeight) y = window.innerHeight - menuHeight - 4;
-
       if (tileTarget) {
         editableTargetRef.current = null;
         setMenuClosing(false);
         setMenu({
-          x,
-          y,
+          x: event.clientX,
+          y: event.clientY,
           hasSelection: false,
           type: "tile",
         });
@@ -171,8 +168,8 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       clickPosRef.current = { x: event.clientX, y: event.clientY };
       setMenuClosing(false);
       setMenu({
-        x,
-        y,
+        x: event.clientX,
+        y: event.clientY,
         hasSelection: selection.length > 0,
         type: "edit",
         inTable: !!tableCell,
@@ -198,30 +195,6 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, []);
-
-  // The open position (above) is clamped with a hardcoded height ESTIMATE, which undershoots the
-  // tallest menu (the table menu) → its bottom items fall off-screen near the window's bottom edge.
-  // After the real DOM exists, measure it and re-clamp within the viewport (bottom first, then top,
-  // so a menu taller than the window shows its top rather than its bottom). Runs in a layout effect
-  // → corrected before paint, no flicker. Idempotent: once it fits, x/y stop changing.
-  useLayoutEffect(() => {
-    if (!menu) return;
-    const el = menuRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const margin = 4;
-    let { x, y } = menu;
-    if (rect.height > 0) {
-      if (y + rect.height > window.innerHeight - margin)
-        y = window.innerHeight - rect.height - margin;
-      if (y < margin) y = margin;
-    }
-    if (rect.width > 0) {
-      if (x + rect.width > window.innerWidth - margin) x = window.innerWidth - rect.width - margin;
-      if (x < margin) x = margin;
-    }
-    if (x !== menu.x || y !== menu.y) setMenu((prev) => (prev ? { ...prev, x, y } : prev));
-  }, [menu]);
 
   // The flyout lives and dies with the menu; hide it the instant the menu starts closing.
   useEffect(() => {
@@ -492,10 +465,12 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       {menu && (
         <div
           ref={menuRef}
-          className={`fixed z-[9999] min-w-[152px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-hidden select-none ${menuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
+          className={`fixed z-[9999] min-w-[152px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-x-hidden overflow-y-auto select-none ${menuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
           style={{
-            left: menu.x,
-            top: menu.y,
+            left: menuPosition?.x ?? menu.x,
+            top: menuPosition?.y ?? menu.y,
+            maxWidth: `calc(100vw - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
+            maxHeight: `calc(100vh - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
           }}
           onMouseDown={(event) => {
             // preventDefault keeps focus (and thus the selection) on the underlying contenteditable

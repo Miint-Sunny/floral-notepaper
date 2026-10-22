@@ -4,7 +4,6 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,17 +13,20 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { AboutPanel } from "./AboutPanel";
 import { exportMarkdownNote, importMarkdownNotes } from "../features/importExport/api";
 import type { LiveEditorHandle } from "../features/markdown/LiveEditor";
+import { MarkdownPreviewLazy as MarkdownPreview } from "../features/markdown/MarkdownPreviewLazy";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { resolveMarkdownImageSrc } from "../features/markdown/imageSrc";
 import { activeHeadingByLine, parseOutline, type OutlineItem } from "../features/markdown/outline";
 import { showToast } from "./Toast";
 import {
-  blockIndexAtOffset,
+  createScrollSyncMap,
+  interpolateScrollOffset,
   measureBlockOffsets,
+  measurePreviewBlockOffsets,
   tagPreviewBlocks,
+  type ScrollSyncMap,
 } from "../features/markdown/scrollSync";
 import {
   chooseDataDirectory,
@@ -50,7 +52,7 @@ import type {
 } from "../features/update/types";
 import { BackgroundLayer } from "./BackgroundLayer";
 import { OutlinePanel } from "./OutlinePanel";
-import { SettingsPanel } from "./SettingsPanel";
+import { POPUP_VIEWPORT_MARGIN, useViewportPopupPosition } from "./popupPosition";
 import { SlidingButtonGroup } from "./SlidingButtonGroup";
 import {
   createNote,
@@ -113,11 +115,17 @@ import {
 type SaveState = "idle" | "dirty" | "saving" | "saved" | "error";
 type SidePanelMode = "about" | "settings";
 
-// 重渲染器按视图懒加载：默认「分栏」用 textarea + 预览，启动时不解析即时编辑器(CM6)；
-// 切到对应视图时才拉取各自的 chunk。两者依赖完全不相交（CM6 ⟂ react-markdown/katex/mermaid）。
-const MarkdownPreview = lazy(() =>
-  import("../features/markdown/MarkdownPreview").then((m) => ({ default: m.MarkdownPreview })),
+// 侧面板只在用户主动打开时挂载，懒加载可把关于面板（贡献者数据、更新设置）
+// 和设置面板从首屏 bundle 中拆出
+const AboutPanel = lazy(() =>
+  import("./AboutPanel").then((module) => ({ default: module.AboutPanel })),
 );
+const SettingsPanel = lazy(() =>
+  import("./SettingsPanel").then((module) => ({ default: module.SettingsPanel })),
+);
+
+// 重渲染器按视图懒加载：即时编辑器(CM6)只在切到即时视图时拉取；预览走上游的 MarkdownPreviewLazy
+// （同样是 lazy + Suspense）。两者依赖完全不相交（CM6 ⟂ react-markdown/katex/mermaid）。
 const LiveEditor = lazy(() =>
   import("../features/markdown/LiveEditor").then((m) => ({ default: m.LiveEditor })),
 );
@@ -157,28 +165,6 @@ interface CategoryMenuState {
   x: number;
   y: number;
   category: string;
-}
-
-/** Re-clamp a hand-rolled popup's open position against the REAL measured height/width, so a menu
- *  whose height is only known after render (a note's "移动到分类" list, a category's confirm-delete
- *  panel) never spills past the window edge (upstream #334). Bottom first, then top — a menu taller
- *  than the viewport shows its top. Returns null when the position already fits (skip the state set,
- *  keep it idempotent so the layout effect settles). */
-function clampMenuPos(
-  pos: { x: number; y: number },
-  rect: { width: number; height: number },
-  margin = 4,
-): { x: number; y: number } | null {
-  let { x, y } = pos;
-  if (rect.height > 0) {
-    if (y + rect.height > window.innerHeight - margin) y = window.innerHeight - rect.height - margin;
-    if (y < margin) y = margin;
-  }
-  if (rect.width > 0) {
-    if (x + rect.width > window.innerWidth - margin) x = window.innerWidth - rect.width - margin;
-    if (x < margin) x = margin;
-  }
-  return x !== pos.x || y !== pos.y ? { x, y } : null;
 }
 
 type FormatAction =
@@ -349,6 +335,9 @@ function applyFormat(
     }
   }
 
+  // Selecting the whole value scrolls the textarea to the top; capture the
+  // scroll offset so we can restore the viewport after replacing the content.
+  const previousScrollTop = textarea.scrollTop;
   textarea.focus();
   textarea.setSelectionRange(0, value.length);
   document.execCommand("insertText", false, result);
@@ -356,6 +345,7 @@ function applyFormat(
   markDirty();
   requestAnimationFrame(() => {
     textarea.setSelectionRange(cursorStart, cursorEnd);
+    textarea.scrollTop = previousScrollTop;
   });
 }
 
@@ -432,7 +422,6 @@ export function MainWindow({
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [noteMenu, setNoteMenu] = useState<NoteMenuState | null>(null);
-  const noteMenuRef = useRef<HTMLDivElement>(null);
   const [noteMenuClosing, setNoteMenuClosing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -482,20 +471,26 @@ export function MainWindow({
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const [categoryMenu, setCategoryMenu] = useState<CategoryMenuState | null>(null);
-  const categoryMenuRef = useRef<HTMLDivElement>(null);
   const [categoryMenuClosing, setCategoryMenuClosing] = useState(false);
   const [categoryMenuConfirmDelete, setCategoryMenuConfirmDelete] = useState(false);
   const [categoryMenuHoverSuppressed, setCategoryMenuHoverSuppressed] = useState(false);
+  const { popupRef: noteMenuRef, popupPosition: noteMenuPosition } = useViewportPopupPosition(
+    noteMenu,
+    `${noteMenuMode}:${categories.length}`,
+  );
+  const { popupRef: categoryMenuRef, popupPosition: categoryMenuPosition } =
+    useViewportPopupPosition(categoryMenu, categoryMenuConfirmDelete);
   const contentRef = useRef<HTMLTextAreaElement>(null);
   const liveEditorRef = useRef<LiveEditorHandle>(null);
   const windowLabelRef = useRef("main");
   const previewScrollRef = useRef<HTMLDivElement>(null);
-  const blockOffsets = useRef<number[]>([]);
+  const scrollMaps = useRef<{
+    editorToPreview: ScrollSyncMap;
+    previewToEditor: ScrollSyncMap;
+  } | null>(null);
   const scrollSource = useRef<"editor" | "preview" | null>(null);
-  const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 滚动同步的重活（getBoundingClientRect + 写 scrollTop）合并到一帧一次，避免一次滚动里
-  // 多个事件各做一遍强制重排。锁(scrollSource/scrollTimer)仍每个事件同步更新。
-  const scrollSyncRaf = useRef(0);
+  const scrollSyncRafRef = useRef<number>(0);
+  const scrollReleaseRafRef = useRef<number>(0);
   const measureDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const measureRafRef = useRef<number>(0);
   const measureControllerRef = useRef<AbortController | null>(null);
@@ -711,12 +706,12 @@ export function MainWindow({
     [notes, categories, noteSortMode, categoryOrder],
   );
 
-  const lineCount = useMemo(() => content.split("\n").length, [content]);
+  const lineCount = useMemo(() => deferredContent.split("\n").length, [deferredContent]);
   const byteSize = useMemo(
-    () => (TEXT_ENCODER.encode(content).length / 1024).toFixed(1),
-    [content],
+    () => (TEXT_ENCODER.encode(deferredContent).length / 1024).toFixed(1),
+    [deferredContent],
   );
-  const charCount = useMemo(() => countNoteChars(content), [content]);
+  const charCount = useMemo(() => countNoteChars(deferredContent), [deferredContent]);
   // 大纲关闭时不解析（关闭时 onCursorLine/effect 都被 outlineTracking 门控、不读 outlineItems）。
   const outlineItems = useMemo(
     () => (outlineVisible ? parseOutline(content) : EMPTY_OUTLINE),
@@ -1338,27 +1333,6 @@ export function MainWindow({
     return () => window.clearTimeout(timer);
   }, [categoryMenuClosing, categoryMenu]);
 
-  // #334: the note menu's open position is clamped against a fixed 76px estimate, but its "移动到分类"
-  // mode lists every category → arbitrarily tall and spills off the bottom. Re-clamp against the real
-  // measured height once rendered; re-runs on noteMenuMode so switching into the tall mode re-fits.
-  useLayoutEffect(() => {
-    if (!noteMenu) return;
-    const el = noteMenuRef.current;
-    if (!el) return;
-    const next = clampMenuPos(noteMenu, el.getBoundingClientRect());
-    if (next) setNoteMenu((prev) => (prev ? { ...prev, ...next } : prev));
-  }, [noteMenu, noteMenuMode]);
-
-  // The category menu opens at the raw cursor position (no estimate at all) and grows with a
-  // confirm-delete panel → same overflow. Measure-clamp it too.
-  useLayoutEffect(() => {
-    if (!categoryMenu) return;
-    const el = categoryMenuRef.current;
-    if (!el) return;
-    const next = clampMenuPos(categoryMenu, el.getBoundingClientRect());
-    if (next) setCategoryMenu((prev) => (prev ? { ...prev, ...next } : prev));
-  }, [categoryMenu, categoryMenuConfirmDelete]);
-
   useEffect(() => {
     if (!categoryMenuHoverSuppressed || !categoryMenu) return;
     const releaseHover = () => setCategoryMenuHoverSuppressed(false);
@@ -1882,16 +1856,11 @@ export function MainWindow({
     event.preventDefault();
     event.stopPropagation();
 
-    const menuWidth = 168;
-    const menuHeight = 76;
-    const x = Math.min(event.clientX, window.innerWidth - menuWidth - 4);
-    const y = Math.min(event.clientY, window.innerHeight - menuHeight - 4);
-
     setNoteMenuClosing(false);
     setHoveredId(noteId);
     setNoteMenu({
-      x: Math.max(4, x),
-      y: Math.max(4, y),
+      x: event.clientX,
+      y: event.clientY,
       noteId,
     });
   };
@@ -2094,6 +2063,22 @@ export function MainWindow({
     setSaveState("dirty");
   };
 
+  // 预览/分栏里直接勾选任务列表（上游 23e6df7）。markDirty 每次渲染都是新函数，经 ref 取最新值，
+  // 让回调只随 deferredContent 变化，memo 化的 MarkdownPreview 不会因新函数引用而每次重渲。
+  const markDirtyRef = useRef(markDirty);
+  markDirtyRef.current = markDirty;
+  const handlePreviewContentChange = useCallback(
+    (nextContent: string) => {
+      // 仅拦截过期预览的写入，不切换整组复选框的 disabled 状态，
+      // 避免延迟预览追上正文之前出现闪烁和键盘焦点丢失。
+      if (contentValueRef.current !== deferredContent) return;
+      contentValueRef.current = nextContent;
+      setContent(nextContent);
+      markDirtyRef.current();
+    },
+    [deferredContent],
+  );
+
   const ensureNoteSaved = useCallback(async (): Promise<string | null> => {
     if (selectedId) return selectedId;
     try {
@@ -2150,7 +2135,7 @@ export function MainWindow({
       if (!textarea) return;
 
       const buffer = await file.arrayBuffer();
-      const relativePath = await saveImage(resolvedId, Array.from(new Uint8Array(buffer)), ext);
+      const relativePath = await saveImage(resolvedId, new Uint8Array(buffer), ext);
       const next = insertMarkdownAtSelection(
         textarea.value,
         textarea.selectionStart,
@@ -2319,6 +2304,14 @@ export function MainWindow({
     measureControllerRef.current?.abort();
   }, []);
 
+  const cancelScheduledScrollSync = useCallback(() => {
+    cancelAnimationFrame(scrollSyncRafRef.current);
+    cancelAnimationFrame(scrollReleaseRafRef.current);
+    scrollSyncRafRef.current = 0;
+    scrollReleaseRafRef.current = 0;
+    scrollSource.current = null;
+  }, []);
+
   const scrollSyncEnabled = settingsConfig?.splitScrollSync ?? true;
 
   const scheduleScrollMeasurement = useCallback(
@@ -2327,20 +2320,38 @@ export function MainWindow({
       if (!contentRef.current || !previewScrollRef.current) return;
 
       // 布局和测量稳定前先清空旧偏移量
-      blockOffsets.current = [];
+      scrollMaps.current = null;
       cancelScrollMeasurement();
 
       const controller = new AbortController();
       measureControllerRef.current = controller;
 
       const measure = async () => {
-        if (!contentRef.current || !previewScrollRef.current) return;
-        const offsets = await measureBlockOffsets(content, contentRef.current, controller.signal);
+        const textarea = contentRef.current;
+        const preview = previewScrollRef.current;
+        if (!textarea || !preview) return;
+
+        const editorOffsets = await measureBlockOffsets(content, textarea, controller.signal);
         if (controller.signal.aborted) return;
-        blockOffsets.current = offsets;
-        if (!controller.signal.aborted && previewScrollRef.current) {
-          tagPreviewBlocks(previewScrollRef.current);
-        }
+
+        tagPreviewBlocks(preview);
+        const previewOffsets = measurePreviewBlockOffsets(preview);
+        const editorMaxScroll = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
+        const previewMaxScroll = Math.max(0, preview.scrollHeight - preview.clientHeight);
+        scrollMaps.current = {
+          editorToPreview: createScrollSyncMap(
+            editorOffsets,
+            previewOffsets,
+            editorMaxScroll,
+            previewMaxScroll,
+          ),
+          previewToEditor: createScrollSyncMap(
+            previewOffsets,
+            editorOffsets,
+            previewMaxScroll,
+            editorMaxScroll,
+          ),
+        };
       };
 
       const runAfterLayout = () => {
@@ -2361,8 +2372,9 @@ export function MainWindow({
   // 切换笔记时通过 rAF 测量（不阻塞首帧渲染），编辑时 debounce 避免频繁重排
   useEffect(() => {
     if (viewMode !== "split" || !scrollSyncEnabled) {
-      blockOffsets.current = [];
+      scrollMaps.current = null;
       cancelScrollMeasurement();
+      cancelScheduledScrollSync();
       return;
     }
 
@@ -2375,6 +2387,7 @@ export function MainWindow({
     };
   }, [
     cancelScrollMeasurement,
+    cancelScheduledScrollSync,
     content,
     scrollSyncEnabled,
     scheduleScrollMeasurement,
@@ -2392,6 +2405,8 @@ export function MainWindow({
     if (splitContainerRef.current) observedElements.push(splitContainerRef.current);
     if (contentRef.current) observedElements.push(contentRef.current);
     if (previewScrollRef.current) observedElements.push(previewScrollRef.current);
+    const previewContent = previewScrollRef.current?.querySelector<HTMLElement>(".font-body");
+    if (previewContent) observedElements.push(previewContent);
 
     if (typeof ResizeObserver === "undefined") {
       const handleResize = () => scheduleScrollMeasurement(120);
@@ -2428,124 +2443,59 @@ export function MainWindow({
     }
   }, [selectedId]);
 
-  // 块内按比例插值的滚动同步：编辑器与预览的每个块各占一段纵向区间且一一对应；
-  // 在当前块内用相同比例换算另一侧的位置 → 不再“块首对齐、块内不动、跨块猛跳”，连续平滑。
-  // 同步锁：每个 scroll 事件都即时更新 scrollSource + 150ms 解锁计时器（防反向回弹环）。
-  const lockScrollSource = useCallback((source: "editor" | "preview") => {
-    scrollSource.current = source;
-    if (scrollTimer.current) clearTimeout(scrollTimer.current);
-    scrollTimer.current = setTimeout(() => {
-      scrollSource.current = null;
-    }, 150);
-  }, []);
-
-  // 把同步函数 fn 合并到下一帧执行（一帧内多个 scroll 事件只跑一次重活）。
-  const scheduleScrollSync = useCallback((fn: () => void) => {
-    if (scrollSyncRaf.current) return;
-    scrollSyncRaf.current = requestAnimationFrame(() => {
-      scrollSyncRaf.current = 0;
-      fn();
+  const releaseScrollSourceAfterPaint = useCallback((source: "editor" | "preview") => {
+    cancelAnimationFrame(scrollReleaseRafRef.current);
+    scrollReleaseRafRef.current = requestAnimationFrame(() => {
+      scrollReleaseRafRef.current = requestAnimationFrame(() => {
+        if (scrollSource.current === source) scrollSource.current = null;
+        scrollReleaseRafRef.current = 0;
+      });
     });
   }, []);
+
+  const scheduleSyncedScroll = useCallback(
+    (source: "editor" | "preview") => {
+      if (scrollSyncRafRef.current) return;
+      scrollSyncRafRef.current = requestAnimationFrame(() => {
+        scrollSyncRafRef.current = 0;
+        const textarea = contentRef.current;
+        const preview = previewScrollRef.current;
+        const maps = scrollMaps.current;
+        if (!textarea || !preview || !maps || scrollSource.current !== source) return;
+
+        if (source === "editor") {
+          preview.scrollTop = interpolateScrollOffset(maps.editorToPreview, textarea.scrollTop);
+        } else {
+          textarea.scrollTop = interpolateScrollOffset(maps.previewToEditor, preview.scrollTop);
+        }
+        releaseScrollSourceAfterPaint(source);
+      });
+    },
+    [releaseScrollSourceAfterPaint],
+  );
 
   const handleEditorScroll = useCallback(() => {
-    if (viewMode !== "split") return;
+    if (viewMode !== "split" || !scrollSyncEnabled || !scrollMaps.current) return;
     if (scrollSource.current === "preview") return;
-    if (!contentRef.current || !previewScrollRef.current) return;
 
-    lockScrollSource("editor");
-    scheduleScrollSync(() => {
-      const textarea = contentRef.current;
-      const preview = previewScrollRef.current;
-      if (!textarea || !preview) return;
-
-      const offsets = blockOffsets.current;
-      if (offsets.length === 0) return;
-
-      const scrollTop = textarea.scrollTop;
-      const i = blockIndexAtOffset(offsets, scrollTop);
-      const elI = preview.querySelector<HTMLElement>(`[data-block-index="${i}"]`);
-      if (!elI) return;
-
-      // 当前块在编辑器中的纵向区间 → 滚动落在块内的比例（最后一块用可滚动到底兜底）
-      const editorStart = offsets[i];
-      const editorEnd =
-        i + 1 < offsets.length ? offsets[i + 1] : textarea.scrollHeight - textarea.clientHeight;
-      const frac =
-        editorEnd > editorStart
-          ? Math.min(1, Math.max(0, (scrollTop - editorStart) / (editorEnd - editorStart)))
-          : 0;
-
-      // 同样的比例套到预览里对应块的区间上
-      const containerTop = preview.getBoundingClientRect().top;
-      const topOf = (el: HTMLElement) =>
-        el.getBoundingClientRect().top - containerTop + preview.scrollTop;
-      const pStart = topOf(elI);
-      const elNext = preview.querySelector<HTMLElement>(`[data-block-index="${i + 1}"]`);
-      const pEnd = elNext ? topOf(elNext) : preview.scrollHeight - preview.clientHeight;
-
-      // 写入前续锁：rAF 触发时刻与事件解耦，若被长任务推迟超 150ms，续锁保证程序化写入
-      // 触发的反向 scroll 事件仍被挡住、不回弹。
-      lockScrollSource("editor");
-      preview.scrollTop = pStart + frac * (pEnd - pStart);
-    });
-  }, [viewMode, lockScrollSource, scheduleScrollSync]);
+    scrollSource.current = "editor";
+    cancelAnimationFrame(scrollReleaseRafRef.current);
+    scrollReleaseRafRef.current = 0;
+    scheduleSyncedScroll("editor");
+  }, [scheduleSyncedScroll, scrollSyncEnabled, viewMode]);
 
   const handlePreviewScroll = useCallback(() => {
-    if (viewMode !== "split") return;
+    if (viewMode !== "split" || !scrollSyncEnabled || !scrollMaps.current) return;
     if (scrollSource.current === "editor") return;
     if (!contentRef.current || !previewScrollRef.current) return;
 
-    lockScrollSource("preview");
-    scheduleScrollSync(() => {
-      const textarea = contentRef.current;
-      const preview = previewScrollRef.current;
-      if (!textarea || !preview) return;
+    scrollSource.current = "preview";
+    cancelAnimationFrame(scrollReleaseRafRef.current);
+    scrollReleaseRafRef.current = 0;
+    scheduleSyncedScroll("preview");
+  }, [scheduleSyncedScroll, scrollSyncEnabled, viewMode]);
 
-      const offsets = blockOffsets.current;
-      const elements = preview.querySelectorAll<HTMLElement>("[data-block-index]");
-      if (offsets.length === 0 || elements.length === 0) return;
-
-      const previewTop = preview.scrollTop;
-      const containerTop = preview.getBoundingClientRect().top;
-      const topOf = (el: HTMLElement) => el.getBoundingClientRect().top - containerTop + previewTop;
-
-      // 预览中位于视口顶的块 = 最后一个 top <= previewTop 的块（elements 按块序排列，可提前 break）
-      let i = 0;
-      let pStart = 0;
-      for (const el of elements) {
-        const top = topOf(el);
-        if (top <= previewTop + 1) {
-          i = parseInt(el.getAttribute("data-block-index")!, 10);
-          pStart = top;
-        } else {
-          break;
-        }
-      }
-      if (i >= offsets.length) return;
-
-      // 该块在预览中的区间 → 比例 → 映射回编辑器同一块的区间
-      const elNext = preview.querySelector<HTMLElement>(`[data-block-index="${i + 1}"]`);
-      const pEnd = elNext ? topOf(elNext) : preview.scrollHeight - preview.clientHeight;
-      const frac =
-        pEnd > pStart ? Math.min(1, Math.max(0, (previewTop - pStart) / (pEnd - pStart))) : 0;
-
-      const editorStart = offsets[i];
-      const editorEnd =
-        i + 1 < offsets.length ? offsets[i + 1] : textarea.scrollHeight - textarea.clientHeight;
-      // 写入前续锁（同 handleEditorScroll）。
-      lockScrollSource("preview");
-      textarea.scrollTop = editorStart + frac * (editorEnd - editorStart);
-    });
-  }, [viewMode, lockScrollSource, scheduleScrollSync]);
-
-  // 卸载时取消挂起的滚动同步 rAF / 解锁计时器。
-  useEffect(() => {
-    return () => {
-      if (scrollSyncRaf.current) cancelAnimationFrame(scrollSyncRaf.current);
-      if (scrollTimer.current) clearTimeout(scrollTimer.current);
-    };
-  }, []);
+  useEffect(() => cancelScheduledScrollSync, [cancelScheduledScrollSync]);
 
   const handlePinEntry = async () => {
     if (!selectedId) return;
@@ -3920,16 +3870,15 @@ export function MainWindow({
                           viewMode === "preview" ? "pt-3" : "pt-1"
                         }`}
                       >
-                        <Suspense fallback={null}>
-                          <MarkdownPreview
-                            content={deferredContent}
-                            fontSize={settingsConfig?.fontSize ?? 14}
-                            renderHtml={settingsConfig?.renderHtmlMarkdown ?? false}
-                            codeWrap={settingsConfig?.codeWrap ?? true}
-                            imageBaseDir={imageBaseDir ?? undefined}
-                            noteDir={imageNoteDir}
-                          />
-                        </Suspense>
+                        <MarkdownPreview
+                          content={deferredContent}
+                          onContentChange={selectedId ? handlePreviewContentChange : undefined}
+                          fontSize={settingsConfig?.fontSize ?? 14}
+                          renderHtml={settingsConfig?.renderHtmlMarkdown ?? false}
+                          codeWrap={settingsConfig?.codeWrap ?? true}
+                          imageBaseDir={imageBaseDir ?? undefined}
+                          noteDir={imageNoteDir}
+                        />
                       </div>
                     </div>
                   )}
@@ -4038,7 +3987,11 @@ export function MainWindow({
                   : "pointer-events-none translate-x-4 opacity-0"
               }`}
             >
-              {mountedSidePanel === "about" ? <AboutPanel onClose={handleCloseAbout} /> : null}
+              {mountedSidePanel === "about" ? (
+                <Suspense fallback={null}>
+                  <AboutPanel onClose={handleCloseAbout} />
+                </Suspense>
+              ) : null}
             </div>
             <div
               className={`absolute inset-0 w-[360px] h-full transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
@@ -4050,12 +4003,14 @@ export function MainWindow({
               }`}
             >
               {mountedSidePanel === "settings" && settingsConfig ? (
-                <SettingsPanel
-                  config={settingsConfig}
-                  onChange={handleSettingsChange}
-                  onMigrateDataDir={() => void handleMigrateDataDir()}
-                  onClose={handleCloseSettings}
-                />
+                <Suspense fallback={null}>
+                  <SettingsPanel
+                    config={settingsConfig}
+                    onChange={handleSettingsChange}
+                    onMigrateDataDir={() => void handleMigrateDataDir()}
+                    onClose={handleCloseSettings}
+                  />
+                </Suspense>
               ) : null}
             </div>
           </div>
@@ -4064,8 +4019,13 @@ export function MainWindow({
       {noteMenu && noteMenuTarget && (
         <div
           ref={noteMenuRef}
-          className={`popup-menu fixed z-[9999] min-w-[168px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-hidden select-none ${noteMenuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
-          style={{ left: noteMenu.x, top: noteMenu.y }}
+          className={`popup-menu fixed z-[9999] min-w-[168px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-x-hidden overflow-y-auto select-none ${noteMenuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
+          style={{
+            left: noteMenuPosition?.x ?? noteMenu.x,
+            top: noteMenuPosition?.y ?? noteMenu.y,
+            maxWidth: `calc(100vw - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
+            maxHeight: `calc(100vh - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
+          }}
           onMouseDown={(event) => event.stopPropagation()}
         >
           {noteMenuMode === "main" ? (
@@ -4127,9 +4087,14 @@ export function MainWindow({
       {categoryMenu && (
         <div
           ref={categoryMenuRef}
-          className={`popup-menu fixed z-[9999] min-w-[140px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-hidden select-none ${categoryMenuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
+          className={`popup-menu fixed z-[9999] min-w-[140px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-x-hidden overflow-y-auto select-none ${categoryMenuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
           data-hover-suppressed={categoryMenuHoverSuppressed ? "" : undefined}
-          style={{ left: categoryMenu.x, top: categoryMenu.y }}
+          style={{
+            left: categoryMenuPosition?.x ?? categoryMenu.x,
+            top: categoryMenuPosition?.y ?? categoryMenu.y,
+            maxWidth: `calc(100vw - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
+            maxHeight: `calc(100vh - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
+          }}
           onMouseDown={(event) => event.stopPropagation()}
         >
           {categoryMenuConfirmDelete ? (

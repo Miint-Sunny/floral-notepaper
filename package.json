@@ -21,7 +21,7 @@
     "@codemirror/language": "^6.12.3",
     "@codemirror/language-data": "^6.5.2",
     "@codemirror/state": "^6.6.0",
-    "@codemirror/view": "^6.43.1",
+    "@codemirror/view": "6.43.1",
     "@lezer/highlight": "^1.2.3",
     "@tauri-apps/api": "~2.11.0",
     "@tauri-apps/plugin-clipboard-manager": "^2.3.2",
@@ -61,10 +61,10 @@
     "tailwindcss": "^4.2.4",
     "typescript": "~5.8.3",
     "vite": "^8.0.16",
-    "vitest": "^4.0.0"
+    "vitest": "^4.1.11"
   },
   "lint-staged": {
-    "*.{ts,tsx,js,jsx,css,json,yml,yaml,html,md}": "oxfmt",
+    "*.{ts,tsx,js,jsx,css,json,yml,yaml,html,md}": "oxfmt --no-error-on-unmatched-pattern",
     "src-tauri/**/*.rs": "cargo fmt --manifest-path src-tauri/Cargo.toml --"
   }
 }
