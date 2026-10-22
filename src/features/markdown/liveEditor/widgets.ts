@@ -668,6 +668,14 @@ export function tableRangeAt(view: EditorView, pos: number): { from: number; to:
   return { from: doc.lineAt(node.from).from, to: doc.lineAt(Math.min(node.to, doc.length)).to };
 }
 
+/** WebKit inserts U+00A0 (no-break space) where the user typed a plain space in several typing
+ *  positions (cell end, doubled spaces) — `white-space: pre-wrap` prevents most of it, but the
+ *  commit path must not serialize whatever remains into the file. GFM cell semantics are plain
+ *  spaces, so normalize; `parseTableModel`'s edge trim then drops the trailing ones. */
+function normalizeCellText(text: string): string {
+  return text.replace(/\u00A0/g, " ");
+}
+
 /** Read the whole editable table back from the DOM into a model. `aligns` is passed through from
  *  the current source (cells don't carry alignment text). Uses `innerText`, not `textContent`: a
  *  multi-line paste makes WebKit insert `<br>`/`<div>`, and `textContent` would flatten `a<br>b`
@@ -676,12 +684,13 @@ export function tableRangeAt(view: EditorView, pos: number): { from: number; to:
 function tableModelFromDOM(wrap: HTMLElement, aligns: TableAlign[]): TableModel {
   const table = wrap.querySelector("table");
   if (!table) return { header: [], aligns, rows: [] };
-  const header = Array.from(
-    table.querySelectorAll<HTMLElement>("thead th"),
-    (c) => c.innerText ?? "",
+  const header = Array.from(table.querySelectorAll<HTMLElement>("thead th"), (c) =>
+    normalizeCellText(c.innerText ?? ""),
   );
   const rows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"), (tr) =>
-    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td) => td.innerText ?? ""),
+    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td) =>
+      normalizeCellText(td.innerText ?? ""),
+    ),
   );
   return { header, aligns, rows };
 }
@@ -958,7 +967,17 @@ export class TableWidget extends WidgetType {
       // separator row only) → reconcile textAlign too, else the menu action wouldn't show.
       const align = model.aligns[col];
       cell.style.textAlign = align ?? "";
-      if (cell.textContent === text) return; // already matches (the normal-typing no-op)
+      // The FOCUSED cell is compared edge-whitespace-tolerantly: the model trims cell edges (GFM
+      // ignores them) while the browser keeps what was typed (incl. WebKit's U+00A0 stand-in), so a
+      // strict compare would reset the cell under the caret during normal typing — the "cell-end
+      // space is swallowed / NBSP lands in the file" bug. NBSP counts as a space and leading/
+      // trailing whitespace is ignored on both sides; only genuinely different content (undo or an
+      // external change) still resets. Non-focused cells keep the strict sync below.
+      const same =
+        cell === active
+          ? normalizeCellText(cell.textContent ?? "").trim() === text.trim()
+          : cell.textContent === text;
+      if (same) return;
       if (cell === active) {
         // The focused cell's DOM differs from the model. During the user's own typing the commit
         // serializes from this DOM, so model === DOM and we returned above. Reaching here means an
