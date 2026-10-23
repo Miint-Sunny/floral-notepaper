@@ -1,6 +1,6 @@
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -46,5 +46,8 @@ export default defineConfig(async () => ({
   },
   test: {
     setupFiles: ["./src/locales/test-setup.ts"],
+    // 测试发现不进 Docs/：文档目录不是测试套件；黑板（本地目录）里的一次性验收脚本按其
+    // 用法要复制到 src/ 下才能解析依赖，留在 Docs/ 只会以「加载失败」污染 npm test 退出码。
+    exclude: [...configDefaults.exclude, "Docs/**"],
   },
 }));
