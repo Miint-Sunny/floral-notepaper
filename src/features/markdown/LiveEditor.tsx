@@ -52,6 +52,22 @@ import {
   arrowRightIntoTable,
 } from "./liveEditor/tableNav";
 import { getImageFiles } from "../images/useImagePaste";
+import { armRevealFreeze } from "./liveEditor/revealFreeze";
+
+/**
+ * 开发用 A/B 开关（S1 验收用，默认关）：localStorage 键 `floral.debug.disableClickGuards` 为
+ * "1" 时，点击守卫全部停用——不再设 `view._noClickScroll`、scroll-freeze 也不启用，供维护者
+ * 在同一个构建里对比「有守卫 / 无守卫」的点击表现（长文滚远后首次点击、切换笔记后首次点击
+ * 有没有视口跳动）。真机 A/B 若得出「无守卫也不跳」（即 S1 冻结揭示已根治），就把守卫代码
+ * 连同本开关一起删除（见黑板 T06 / live-editor-v2 §3 的「彻底」验收标准）。
+ */
+const DISABLE_CLICK_GUARDS = (() => {
+  try {
+    return window.localStorage.getItem("floral.debug.disableClickGuards") === "1";
+  } catch {
+    return false;
+  }
+})();
 
 export interface LiveEditorProps {
   value: string;
@@ -457,6 +473,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       pinRaf = requestAnimationFrame(pinTick);
     };
     const armSuppress = () => {
+      if (DISABLE_CLICK_GUARDS) return; // A/B 开关：无守卫模式（见常量处的说明）
       if (view.composing) return; // never interfere with IME composition
       setNoClickScroll(true); // kernel guard: drop CM6's JS scroll paths (anchor + scrollTarget)
       // Freeze scrollTop at the click position for one short window to also catch the NATIVE
@@ -511,6 +528,9 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     view.contentDOM.addEventListener("compositionend", onCompositionEnd, true);
     view.contentDOM.addEventListener("live-table-command", onTableCommand);
     view.contentDOM.addEventListener("live-insert-table", onInsertTable);
+    // S1（P5）：点击期间冻结「揭示」——pointerdown 冻结、pointerup 后 100ms 解冻并重建一次
+    // （见 revealFreeze.ts）。只读模式没有揭示可言，不挂。
+    const disposeRevealFreeze = readOnlyRef.current ? null : armRevealFreeze(view);
 
     // Measure code geometry once the view has laid out, then keep it current on resize
     // (window resize, sidebar/outline toggle, split-pane drag all change the wrap width).
@@ -529,6 +549,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     return () => {
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
+      disposeRevealFreeze?.();
       view.contentDOM.removeEventListener("mousedown", armSuppress, true);
       view.scrollDOM.removeEventListener("keydown", endGuard, true);
       view.scrollDOM.removeEventListener("scroll", onScroll);

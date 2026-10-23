@@ -23,6 +23,7 @@ import {
 import { isEditableTable, parseTableModel } from "./tableModel";
 import { codeLangLoaded } from "./codeHighlight";
 import { enterTableSourceEffect, inTableSourceMode, tableSourceModeField } from "./tableSourceMode";
+import { setRevealFrozen } from "./revealFreeze";
 import { isImageOnlyHtml } from "../imageSizing";
 
 export interface LivePreviewOptions {
@@ -495,29 +496,33 @@ export function livePreview(options: LivePreviewOptions): Extension {
   // tableSourceModeField is a module-level singleton: it survives compartment reconfigures (the
   // same field instance stays in the new configuration), so an open escape hatch isn't lost when
   // settings change mid-edit.
-  const decorationsField = StateField.define<DecorationSet>({
-    create: (state) => buildDecorations(state, options),
+  const decorationsField = StateField.define<{ deco: DecorationSet; frozen: boolean }>({
+    create: (state) => ({ deco: buildDecorations(state, options), frozen: false }),
     update: (value, tr) => {
       const forced = tr.effects.some(
         (e) => e.is(rebuildLivePreviewEffect) || e.is(enterTableSourceEffect),
       );
-      // During IME composition, defer rebuilding decorations — hiding syntax / swapping
-      // widgets mid-compose disrupts the candidate window & caret. Map the existing set
-      // through any doc change so positions stay valid; compositionend dispatches a forced
-      // rebuild (below) to restore correct decorations once.
-      if (!forced && options.isComposing?.()) {
-        return tr.docChanged ? value.map(tr.changes) : value;
+      // Reveal-freeze (click stability, S1/P5): between pointerdown and pointerup+100ms the
+      // decoration set must NOT follow the new selection — swapping widgets / active-line reveal
+      // under the pointer is what moves the click target. Same shape as the IME gate below: map
+      // the existing set through doc changes so positions stay valid. Unfreezing forces exactly
+      // one rebuild so the reveal catches up with the selection that moved while frozen.
+      const freezeChange = tr.effects.find((e) => e.is(setRevealFrozen));
+      const frozen = freezeChange ? freezeChange.value : value.frozen;
+      const unfroze = freezeChange != null && !freezeChange.value;
+      if (!forced && !unfroze && (frozen || options.isComposing?.())) {
+        return { deco: tr.docChanged ? value.deco.map(tr.changes) : value.deco, frozen };
       }
       const foldChanged = tr.effects.some((e) => e.is(foldEffect) || e.is(unfoldEffect));
       // A code grammar finished loading → rebuild so inactive code widgets re-render
       // with syntax colours (see codeHighlight.ensureLanguage).
       const grammarLoaded = tr.effects.some((e) => e.is(codeLangLoaded));
-      if (tr.docChanged || tr.selection || foldChanged || grammarLoaded || forced) {
-        return buildDecorations(tr.state, options);
+      if (tr.docChanged || tr.selection || foldChanged || grammarLoaded || forced || unfroze) {
+        return { deco: buildDecorations(tr.state, options), frozen };
       }
-      return value;
+      return { deco: value.deco, frozen };
     },
-    provide: (field) => EditorView.decorations.from(field),
+    provide: (field) => EditorView.decorations.from(field, (value) => value.deco),
   });
   return [tableSourceModeField, decorationsField];
 }
