@@ -790,7 +790,10 @@ input::placeholder {
 
 /* Rendered table widget */
 .cm-md-table-wrap {
-  margin: 0.6em 0;
+  /* Padding, not margin: CM6 measures a block widget's border box, so vertical margins were
+     missing from its height map (~19px per table) and released as a jump when the table
+     re-entered the viewport. */
+  padding: 0.6em 0;
   overflow-x: auto;
   cursor: text;
 }

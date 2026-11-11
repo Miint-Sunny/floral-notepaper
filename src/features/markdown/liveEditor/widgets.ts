@@ -608,7 +608,8 @@ export class ImageWidget extends WidgetType {
     img.src = resolved;
     img.alt = unescapeMarkdown(this.alt);
     if (this.title) img.title = unescapeMarkdown(this.title);
-    img.loading = "lazy";
+    // No loading="lazy": CM6 only renders lines near the viewport anyway, and a deferred decode
+    // grows the line after CM6 measured it — one more late height change under the reader.
     img.className = "cm-md-image";
     trackImageHeight(view, img, wrap, imageHeightKey(resolved, null));
     wrap.appendChild(img);
@@ -1312,7 +1313,6 @@ function renderHtmlFragment(
   for (const img of frag.querySelectorAll("img")) {
     const raw = img.getAttribute("src");
     if (raw) img.setAttribute("src", resolveImageSrc(raw));
-    img.loading = "lazy";
   }
   return frag;
 }
@@ -1445,7 +1445,10 @@ export class HtmlInlineWidget extends WidgetType {
     wireImgOnlyHtml(view, span, this.source, this.resolveImageSrc, this.resizable, ["HTMLTag"]);
     return span;
   }
-  ignoreEvent() {
-    return true;
+  ignoreEvent(event: Event) {
+    // Same as ImageWidget: let CM6 place the caret for a mousedown on this contenteditable=false
+    // island instead of WKWebView's native island heuristic (which lands lower-half clicks on the
+    // next line). The resize handle stops its own mousedown, so dragging is unaffected.
+    return event.type !== "mousedown";
   }
 }
