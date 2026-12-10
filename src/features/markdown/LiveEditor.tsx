@@ -40,6 +40,7 @@ const codeFoldingExtension = codeFolding({
 import { liveEditorTheme, liveHighlighting } from "./liveEditor/theme";
 import { livePreview, rebuildLivePreviewEffect } from "./liveEditor/livePreview";
 import type { CodeMetrics } from "./liveEditor/widgets";
+import { attachCatapultProbe } from "./liveEditor/catapultProbe";
 import {
   getTableCellContext,
   insertTableAtCursor,
@@ -490,6 +491,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     ) => {
       if (Date.now() < pinUntil) pinTop += diff;
     };
+    const disposeCatapultProbe = attachCatapultProbe(view);
     const endGuard = () => {
       window.clearTimeout(clearTimer);
       setNoClickScroll(false);
@@ -556,6 +558,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       view.contentDOM.removeEventListener("live-insert-table", onInsertTable);
       window.clearTimeout(clearTimer);
       if (pinRaf) cancelAnimationFrame(pinRaf);
+      disposeCatapultProbe();
       armSuppressRef.current = null;
       endGuardRef.current = null;
       view.destroy();
