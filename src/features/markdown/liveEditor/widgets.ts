@@ -915,6 +915,76 @@ export function restoreCellFocus(
 }
 
 /**
+ * Returns the document start offset of each non-empty line in `source` (matching `parseTableModel`'s
+ * `line.trim().length > 0` filter so `[0]` is the header, `[1]` the separator, and `[2 + r]` body row `r`).
+ */
+export function tableRowOffsets(source: string, baseFrom: number): number[] {
+  const offsets: number[] = [];
+  let pos = baseFrom;
+  for (const line of source.split("\n")) {
+    if (line.trim().length > 0) {
+      offsets.push(pos);
+    }
+    pos += line.length + 1;
+  }
+  return offsets;
+}
+
+/**
+ * Maps a vertical click ratio (`[0, 1]`) inside a tall read-only block widget to an approximate
+ * document offset inside `source` (line-start for multi-line blocks, proportional char offset for
+ * single-line blocks such as minified HTML tables).
+ */
+export function sourceOffsetAtRatio(source: string, baseFrom: number, ratio: number): number {
+  const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+  const lines = source.split("\n");
+  if (lines.length > 1) {
+    const targetIdx = Math.min(lines.length - 1, Math.floor(clamped * lines.length));
+    let pos = baseFrom;
+    for (let i = 0; i < targetIdx; i++) {
+      pos += lines[i].length + 1;
+    }
+    return pos;
+  }
+  return baseFrom + Math.round(clamped * source.length);
+}
+
+/**
+ * When a tall read-only block widget whose top was scrolled above the viewport swaps to raw source,
+ * CM6's scrollAnchor stays anchored on the block's top above the viewport and does not adjust
+ * scrollTop if the clicked lower line shifts vertically. Measure the new caret line after layout
+ * and shift scrollTop (updating scroll-freeze via `_onAnchorCorrect`) so the clicked row stays at
+ * `clickedY`.
+ */
+function keepClickedPosOnScreen(
+  view: EditorView,
+  pos: number,
+  clickedY: number,
+  wasTopOffscreen: boolean,
+): void {
+  if (!wasTopOffscreen) return;
+  view.requestMeasure({
+    read(v) {
+      try {
+        const c = v.coordsAtPos(pos);
+        return c ? c.top - clickedY : null;
+      } catch {
+        return null;
+      }
+    },
+    write(delta, v) {
+      if (delta == null || Math.abs(delta) <= 2) return;
+      const prev = v.scrollDOM.scrollTop;
+      v.scrollDOM.scrollTop = Math.max(0, prev + delta);
+      const actual = v.scrollDOM.scrollTop - prev;
+      if (Math.abs(actual) > 0.5) {
+        (v as unknown as { _onAnchorCorrect?: (d: number) => void })._onAnchorCorrect?.(actual);
+      }
+    },
+  });
+}
+
+/**
  * Renders a GFM pipe table via the fuzz-hardened `tableModel` (the same parse/serialize for both
  * render and edit — no duplicate parser). Reports an `estimatedHeight` so an off-screen table is
  * not under-estimated to ~0 — the same anti-jump lever as `CodeBlockWidget` (task #8).
@@ -1045,16 +1115,19 @@ export class TableWidget extends WidgetType {
     const aligns = model.aligns;
     const table = document.createElement("table");
     table.className = "cm-md-table";
+    const rowOffsets = !this.editable ? tableRowOffsets(this.source, this.from) : null;
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
+    if (rowOffsets) headRow.dataset.from = String(rowOffsets[0] ?? this.from);
     model.header.forEach((cell, i) =>
       headRow.appendChild(this.makeCell("th", cell, aligns[i] ?? null)),
     );
     thead.appendChild(headRow);
     table.appendChild(thead);
     const tbody = document.createElement("tbody");
-    model.rows.forEach((row) => {
+    model.rows.forEach((row, r) => {
       const tr = document.createElement("tr");
+      if (rowOffsets) tr.dataset.from = String(rowOffsets[2 + r] ?? this.from);
       model.header.forEach((_, i) =>
         tr.appendChild(this.makeCell("td", row[i] ?? "", aligns[i] ?? null)),
       );
@@ -1065,11 +1138,31 @@ export class TableWidget extends WidgetType {
 
     if (!this.editable) {
       wrap.addEventListener("mousedown", (event) => {
+        const wrapRect = wrap.getBoundingClientRect();
+        const scRect = view.scrollDOM.getBoundingClientRect();
+        const wasTopOffscreen = wrapRect.top < scRect.top;
+        let baseFrom = this.from;
+        try {
+          baseFrom = view.posAtDOM(wrap);
+        } catch {
+          // fall back to construction-time offset
+        }
+        const row = (event.target as HTMLElement | null)?.closest("tr") as HTMLElement | null;
+        const rowFrom = row?.dataset.from ? Number(row.dataset.from) : Number.NaN;
+        const rawPos = Number.isFinite(rowFrom)
+          ? rowFrom + (baseFrom - this.from)
+          : sourceOffsetAtRatio(
+              this.source,
+              baseFrom,
+              wrapRect.height > 0 ? (event.clientY - wrapRect.top) / wrapRect.height : 0,
+            );
+        const pos = Math.min(view.state.doc.length, Math.max(0, rawPos));
         event.preventDefault();
-        // No scrollIntoView (see CodeBlockWidget): the table is already on-screen; the
-        // scroll-anchor guard keeps the click point stable.
-        view.dispatch({ selection: { anchor: this.from } });
+        // No scrollIntoView (see CodeBlockWidget): the table is already on-screen; keep the
+        // clicked line anchored at clickedY if the widget top was scrolled out of view.
+        view.dispatch({ selection: { anchor: pos } });
         view.focus();
+        keepClickedPosOnScreen(view, pos, event.clientY, wasTopOffscreen);
       });
       return wrap;
     }
@@ -1407,13 +1500,28 @@ export class HtmlBlockWidget extends WidgetType {
     const wrap = document.createElement("div");
     wrap.className = "cm-md-html-block";
     wrap.appendChild(renderHtmlFragment(this.source, this.resolveImageSrc));
-    // Read-only: clicking anywhere drops the cursor into the raw HTML source (swap-to-source),
-    // mirroring TableWidget. No scrollIntoView — the block is already on-screen. (The resize
-    // handle stops its own mousedown, so a drag never triggers the swap.)
+    // Read-only: clicking drops the cursor at the row corresponding to the click position
+    // instead of always jumping to `this.from` (which sits off-screen for tall blocks).
+    // The resize handle stops its own mousedown, so a drag never triggers the swap.
     wrap.addEventListener("mousedown", (event) => {
+      const wrapRect = wrap.getBoundingClientRect();
+      const scRect = view.scrollDOM.getBoundingClientRect();
+      const wasTopOffscreen = wrapRect.top < scRect.top;
+      let baseFrom = this.from;
+      try {
+        baseFrom = view.posAtDOM(wrap);
+      } catch {
+        // fall back to construction-time offset
+      }
+      const ratio = wrapRect.height > 0 ? (event.clientY - wrapRect.top) / wrapRect.height : 0;
+      const pos = Math.min(
+        view.state.doc.length,
+        Math.max(0, sourceOffsetAtRatio(this.source, baseFrom, ratio)),
+      );
       event.preventDefault();
-      view.dispatch({ selection: { anchor: this.from } });
+      view.dispatch({ selection: { anchor: pos } });
       view.focus();
+      keepClickedPosOnScreen(view, pos, event.clientY, wasTopOffscreen);
     });
     wireImgOnlyHtml(view, wrap, this.source, this.resolveImageSrc, this.resizable, ["HTMLBlock"]);
     return wrap;

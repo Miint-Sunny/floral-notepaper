@@ -1,0 +1,112 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it } from "vitest";
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { livePreview } from "./livePreview";
+import { sourceOffsetAtRatio, tableRowOffsets } from "./widgets";
+
+const mounted: EditorView[] = [];
+afterEach(() => {
+  while (mounted.length) mounted.pop()!.destroy();
+});
+
+function mount(doc: string, renderHtml = false): EditorView {
+  const parent = document.createElement("div");
+  document.body.appendChild(parent);
+  const view = new EditorView({
+    parent,
+    state: EditorState.create({
+      doc,
+      extensions: [
+        markdown({ base: markdownLanguage }),
+        livePreview({ resolveImageSrc: (src) => src, renderHtml }),
+      ],
+    }),
+  });
+  mounted.push(view);
+  return view;
+}
+
+describe("tall read-only block click targeting", () => {
+  it("tableRowOffsets computes exact line-start offsets and skips blank lines", () => {
+    const src = "| A | B |\n\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
+    const offsets = tableRowOffsets(src, 100);
+    expect(offsets).toEqual([
+      100,
+      100 + src.indexOf("| --- |"),
+      100 + src.indexOf("| 1 |"),
+      100 + src.indexOf("| 3 |"),
+    ]);
+  });
+
+  it("sourceOffsetAtRatio maps ratios for multi-line and single-line blocks with clamping", () => {
+    const multi = "<tr>1</tr>\n<tr>2</tr>\n<tr>3</tr>\n<tr>4</tr>";
+    expect(sourceOffsetAtRatio(multi, 50, -0.5)).toBe(50);
+    expect(sourceOffsetAtRatio(multi, 50, 0)).toBe(50);
+    expect(sourceOffsetAtRatio(multi, 50, 0.5)).toBe(50 + multi.indexOf("<tr>3</tr>"));
+    expect(sourceOffsetAtRatio(multi, 50, 1)).toBe(50 + multi.indexOf("<tr>4</tr>"));
+    expect(sourceOffsetAtRatio(multi, 50, 2)).toBe(50 + multi.indexOf("<tr>4</tr>"));
+
+    const single = "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>";
+    expect(sourceOffsetAtRatio(single, 10, 0)).toBe(10);
+    expect(sourceOffsetAtRatio(single, 10, 0.5)).toBe(10 + Math.round(0.5 * single.length));
+    expect(sourceOffsetAtRatio(single, 10, 1)).toBe(10 + single.length);
+  });
+
+  it("clicking a body row in an ambiguous read-only TableWidget lands on that row instead of block start", () => {
+    const rows = ["| Col1 | Col2 |", "| --- | --- |"];
+    for (let r = 1; r <= 15; r++) rows.push(`| R${r}A | R${r}B | overflow${r} |`);
+    const tableSrc = rows.join("\n");
+    const doc = `Intro paragraph.\n\n${tableSrc}\n\nOutro paragraph.`;
+    const tableFrom = doc.indexOf("| Col1 |");
+    const view = mount(doc);
+
+    const wrap = view.dom.querySelector(".cm-md-table-wrap") as HTMLElement | null;
+    expect(wrap).not.toBeNull();
+    const trs = wrap!.querySelectorAll("tbody tr");
+    expect(trs.length).toBe(15);
+
+    const targetRow = trs[9] as HTMLElement; // 10th body row (R10A)
+    targetRow.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+
+    const expectedOffset = tableFrom + tableSrc.indexOf("| R10A |");
+    expect(view.state.selection.main.head).toBe(expectedOffset);
+    expect(view.state.selection.main.head).not.toBe(tableFrom);
+  });
+
+  it("clicking the lower half of a multi-line HtmlBlockWidget lands near that vertical ratio instead of block start", () => {
+    const lines = ["<table>"];
+    for (let r = 1; r <= 8; r++) lines.push(`  <tr><td>Row ${r}</td></tr>`);
+    lines.push("</table>");
+    const htmlSrc = lines.join("\n");
+    const doc = `Intro paragraph.\n\n${htmlSrc}\n\nOutro.`;
+    const htmlFrom = doc.indexOf("<table>");
+    const view = mount(doc, true);
+
+    const wrap = view.dom.querySelector(".cm-md-html-block") as HTMLElement | null;
+    expect(wrap).not.toBeNull();
+    wrap!.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 400,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    wrap!.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: 50, clientY: 300 }),
+    );
+
+    const expectedIdx = Math.floor(0.75 * lines.length); // line 7
+    const expectedLine = lines[expectedIdx];
+    const expectedPos = htmlFrom + htmlSrc.indexOf(expectedLine);
+    expect(view.state.selection.main.head).toBe(expectedPos);
+    expect(view.state.selection.main.head).toBeGreaterThan(htmlFrom);
+  });
+});
