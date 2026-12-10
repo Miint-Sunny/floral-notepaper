@@ -17,6 +17,7 @@ import {
   unescapeMarkdown,
 } from "../imageSizing";
 import DOMPurify from "dompurify";
+import { getImageHeight, imageHeightKey, setImageHeight } from "./imageHeightCache";
 
 const COPY_ICON =
   '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
@@ -441,15 +442,12 @@ function nodeRangeNear(
 }
 
 /**
- * Rendered image heights by resolved src + width spec, feeding `estimatedHeight` so an off-screen
- * image line is not under-estimated to one text line — the same anti-teleport lever as code blocks
- * and tables (task #8). CM6 consumes inline widgets' estimatedHeight too (its height map raises a
- * line's estimate for any widget ≥5px). Session-scoped; repopulated on first render.
+ * Rendered image heights by resolved src + width spec (persisted in localStorage via bounded
+ * LRU), feeding `estimatedHeight` so an off-screen image line is not under-estimated to one text
+ * line even on cold launch — the same anti-teleport lever as code blocks and tables (task #8). CM6
+ * consumes inline widgets' estimatedHeight too (its height map raises a line's estimate for any
+ * widget ≥5px).
  */
-const imageHeightCache = new Map<string, number>();
-function imageHeightKey(resolvedSrc: string, widthPx: number | null): string {
-  return `${resolvedSrc}|${widthPx ?? "auto"}`;
-}
 
 /**
  * Track an image's contribution to its line's height, and — critically — tell CM6 to RE-MEASURE
@@ -473,16 +471,26 @@ function trackImageHeight(
   root: HTMLElement,
   key: string,
 ): void {
-  const cached = imageHeightCache.get(key);
+  const cached = getImageHeight(key);
   if (cached != null && cached > 0) {
     // The cache holds the root's margin-box; the root wraps the img tightly, so pre-sizing the
-    // img to (cached − margins) reproduces the loaded layout.
+    // img to (cached − margins) reproduces the loaded layout. When toDOM() calls us before CM6
+    // inserts `root` into the document, getComputedStyle returns 0 margin; refine on a microtask
+    // right after CM6 mounts it (before paint and rAF measure).
     img.style.height = `${Math.max(1, Math.round(cached - rootVerticalMargins(root)))}px`;
+    if (!root.isConnected) {
+      queueMicrotask(() => {
+        if (root.isConnected && img.style.height) {
+          const m = rootVerticalMargins(root);
+          if (m > 0) img.style.height = `${Math.max(1, Math.round(cached - m))}px`;
+        }
+      });
+    }
   }
   const settle = () => {
     img.style.height = "";
     const h = root.getBoundingClientRect().height + rootVerticalMargins(root);
-    if (h > 0) imageHeightCache.set(key, h);
+    if (h > 0) setImageHeight(key, h);
     try {
       view.requestMeasure();
     } catch {
@@ -597,7 +605,7 @@ export class ImageWidget extends WidgetType {
   }
   /** Markdown images carry no width — keyed as "auto" (the rendered, 60%-capped height). */
   get estimatedHeight() {
-    return imageHeightCache.get(imageHeightKey(this.resolvedSrc, null)) ?? -1;
+    return getImageHeight(imageHeightKey(this.resolvedSrc, null)) ?? -1;
   }
   toDOM(view: EditorView) {
     const wrap = document.createElement("span");
@@ -1415,7 +1423,7 @@ function imgOnlyHtmlEstimatedHeight(source: string, resolve: (src: string) => st
   if (!isImageOnlyHtml(source)) return -1;
   const info = parseImgTag(source);
   if (!info) return -1;
-  return imageHeightCache.get(imageHeightKey(resolve(info.src), info.widthPx)) ?? -1;
+  return getImageHeight(imageHeightKey(resolve(info.src), info.widthPx)) ?? -1;
 }
 
 /**
