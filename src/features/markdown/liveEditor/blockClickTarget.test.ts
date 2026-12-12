@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
@@ -136,5 +136,93 @@ describe("tall read-only block click targeting", () => {
     );
 
     expect(view.state.selection.main.head).toBe(htmlFrom);
+  });
+
+  it("defers keepClickedPosOnScreen until after the initial measure rAF and adjusts scrollTop + _onAnchorCorrect", () => {
+    const lines = ["<table>"];
+    for (let r = 1; r <= 8; r++) lines.push(`  <tr><td>Row ${r}</td></tr>`);
+    lines.push("</table>");
+    const doc = `Intro.\n\n${lines.join("\n")}\n\nOutro.`;
+    const view = mount(doc, true);
+
+    const wrap = view.dom.querySelector(".cm-md-html-block") as HTMLElement;
+    expect(wrap).not.toBeNull();
+    wrap.getBoundingClientRect = () =>
+      ({
+        top: -500,
+        bottom: 400,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 900,
+        x: 0,
+        y: -500,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    view.scrollDOM.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 600,
+        left: 0,
+        right: 800,
+        width: 800,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    let scrollVal = 1000;
+    Object.defineProperty(view.scrollDOM, "scrollTop", {
+      configurable: true,
+      get: () => scrollVal,
+      set: (v: number) => {
+        scrollVal = v;
+      },
+    });
+    const anchorSpy = vi.fn();
+    (view as unknown as { _onAnchorCorrect?: (d: number) => void })._onAnchorCorrect = anchorSpy;
+    vi.spyOn(view, "coordsAtPos").mockReturnValue({
+      top: 520,
+      bottom: 546,
+      left: 0,
+      right: 100,
+    });
+    const reqSpy = vi.spyOn(view, "requestMeasure");
+
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+
+    try {
+      wrap.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: 50, clientY: 320 }),
+      );
+
+      // Must NOT schedule keepClickedPosOnScreen's requestMeasure in the same iteration as dispatch().
+      const measureCallsAtClick = reqSpy.mock.calls.length;
+      expect(rafQueue.length).toBeGreaterThanOrEqual(1);
+
+      // Simulate Frame 1 completing CM6's initial measure/scrollAnchor, then firing our deferred rAF.
+      const ourRaf = rafQueue.pop()!;
+      ourRaf(16);
+      expect(reqSpy.mock.calls.length).toBe(measureCallsAtClick + 1);
+
+      const measureSpec = reqSpy.mock.calls[reqSpy.mock.calls.length - 1][0] as {
+        read: (v: EditorView) => number | null;
+        write: (d: number | null, v: EditorView) => void;
+      };
+      const delta = measureSpec.read(view);
+      expect(delta).toBe(200);
+      measureSpec.write(delta, view);
+
+      expect(scrollVal).toBe(1200);
+      expect(anchorSpy).toHaveBeenCalledWith(200);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 });

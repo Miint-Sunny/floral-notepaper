@@ -961,9 +961,11 @@ export function sourceOffsetAtRatio(source: string, baseFrom: number, ratio: num
 /**
  * When a tall read-only block widget whose top was scrolled above the viewport swaps to raw source,
  * CM6's scrollAnchor stays anchored on the block's top above the viewport and does not adjust
- * scrollTop if the clicked lower line shifts vertically. Measure the new caret line after layout
- * and shift scrollTop (updating scroll-freeze via `_onAnchorCorrect`) so the clicked row stays at
- * `clickedY`.
+ * scrollTop if the clicked lower line shifts vertically. Wait one rAF so CM6 finishes its own
+ * measure/scrollAnchor pass for any height changes above the block first (preventing CM6's
+ * scrollAnchor from double-adding its offset on top of ours), then measure the new caret line
+ * and shift scrollTop (updating scroll-freeze via `_onAnchorCorrect`) so the clicked row stays
+ * at `clickedY`.
  */
 function keepClickedPosOnScreen(
   view: EditorView,
@@ -972,24 +974,27 @@ function keepClickedPosOnScreen(
   wasTopOffscreen: boolean,
 ): void {
   if (!wasTopOffscreen) return;
-  view.requestMeasure({
-    read(v) {
-      try {
-        const c = v.coordsAtPos(pos);
-        return c ? c.top - clickedY : null;
-      } catch {
-        return null;
-      }
-    },
-    write(delta, v) {
-      if (delta == null || Math.abs(delta) <= 2) return;
-      const prev = v.scrollDOM.scrollTop;
-      v.scrollDOM.scrollTop = Math.max(0, prev + delta);
-      const actual = v.scrollDOM.scrollTop - prev;
-      if (Math.abs(actual) > 0.5) {
-        (v as unknown as { _onAnchorCorrect?: (d: number) => void })._onAnchorCorrect?.(actual);
-      }
-    },
+  requestAnimationFrame(() => {
+    if (!view.dom.isConnected) return;
+    view.requestMeasure({
+      read(v) {
+        try {
+          const c = v.coordsAtPos(pos);
+          return c ? c.top - clickedY : null;
+        } catch {
+          return null;
+        }
+      },
+      write(delta, v) {
+        if (delta == null || Math.abs(delta) <= 2) return;
+        const prev = v.scrollDOM.scrollTop;
+        v.scrollDOM.scrollTop = Math.max(0, prev + delta);
+        const actual = v.scrollDOM.scrollTop - prev;
+        if (Math.abs(actual) > 0.5) {
+          (v as unknown as { _onAnchorCorrect?: (d: number) => void })._onAnchorCorrect?.(actual);
+        }
+      },
+    });
   });
 }
 
