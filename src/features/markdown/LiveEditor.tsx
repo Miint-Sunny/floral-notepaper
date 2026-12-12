@@ -469,14 +469,16 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     };
     const armSuppress = () => {
       if (view.composing) return; // never interfere with IME composition
-      setNoClickScroll(true); // kernel guard: drop CM6's JS scroll paths (anchor + scrollTarget)
+      setNoClickScroll(true); // kernel guard: drop any pending CM6 scrollTarget
       // Freeze scrollTop at the click position for one short window to also catch the NATIVE
       // click-scroll teleport (WKWebView pulling the focused caret into view on click — goes
       // through no JS scroll path, so the kernel guard misses it). rAF restores before paint;
       // the `scroll` listener catches WKWebView's async-painted scroll. Native wheel resumes when
-      // the window ends (300ms) or the user types (keydown).
+      // the window ends or the user types (keydown). 150ms: on a real WKWebView the native jump
+      // lands 21–80ms after the click (T11 device run), and a 300ms window pulled back a quick
+      // trackpad scroll started right after the click.
       pinTop = view.scrollDOM.scrollTop;
-      pinUntil = Date.now() + 300;
+      pinUntil = Date.now() + 150;
       if (!pinRaf) pinRaf = requestAnimationFrame(pinTick);
       window.clearTimeout(clearTimer);
       clearTimer = window.setTimeout(() => setNoClickScroll(false), 1500);
