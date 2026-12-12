@@ -790,7 +790,10 @@ input::placeholder {
 
 /* Rendered table widget */
 .cm-md-table-wrap {
-  margin: 0.6em 0;
+  /* Padding, not margin: CM6 measures a block widget's border box, so vertical margins were
+     missing from its height map (~19px per table) and released as a jump when the table
+     re-entered the viewport. */
+  padding: 0.6em 0;
   overflow-x: auto;
   cursor: text;
 }
@@ -812,6 +815,13 @@ input::placeholder {
 }
 .cm-md-table td {
   color: var(--color-ink-soft);
+}
+/* 可编辑单元格按输入原样保留空白（格尾/连续空格直接显示）。默认的 white-space 折叠下，
+   WebKit 为保住格尾空格会改写为 U+00A0（nbsp），写进文件就是脏字节；pre-wrap 让普通空格
+   可见，WebKit 不再改写。只作用于可编辑格——只读表格与列宽计算不受影响。 */
+.cm-md-table th[contenteditable="true"],
+.cm-md-table td[contenteditable="true"] {
+  white-space: pre-wrap;
 }
 .cm-md-table-source {
   font-family: var(--font-mono);

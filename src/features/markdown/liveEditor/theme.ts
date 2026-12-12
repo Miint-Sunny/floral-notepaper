@@ -224,8 +224,9 @@ export function liveEditorTheme(fontSize: number) {
     ".cm-md-image-wrap:hover .cm-md-image-handle, .cm-md-image-resizing .cm-md-image-handle": {
       opacity: "1",
     },
+    // Padding, not margin: CM6 measures block widgets by border box (see .cm-md-table-wrap).
     ".cm-md-html-block": {
-      margin: "0.4em 0",
+      padding: "0.4em 0",
       overflowX: "auto",
     },
     ".cm-md-html-block table": {

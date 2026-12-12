@@ -24,6 +24,7 @@ import {
 import { markdown, markdownLanguage, markdownKeymap } from "@codemirror/lang-markdown";
 import { codeFolding } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
+import { cjkFriendlyEmphasis, cjkFriendlyStrikethrough } from "./liveEditor/cjkEmphasis";
 
 const codeFoldingExtension = codeFolding({
   placeholderDOM(_view, onclick) {
@@ -39,6 +40,7 @@ const codeFoldingExtension = codeFolding({
 import { liveEditorTheme, liveHighlighting } from "./liveEditor/theme";
 import { livePreview, rebuildLivePreviewEffect } from "./liveEditor/livePreview";
 import type { CodeMetrics } from "./liveEditor/widgets";
+import { attachCatapultProbe } from "./liveEditor/catapultProbe";
 import {
   getTableCellContext,
   insertTableAtCursor,
@@ -206,6 +208,9 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
         if (!view) return;
         const lineNumber = Math.min(Math.max(Math.trunc(line), 1), view.state.doc.lines);
         const pos = view.state.doc.line(lineNumber).from;
+        // An outline jump right after a click would otherwise be dropped by the click guard
+        // (it discards pending scroll targets for 1.5s). This scroll is explicit — let it through.
+        endGuardRef.current?.();
         view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "start" }) });
       },
       getCursorLine() {
@@ -264,6 +269,7 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
   // Lets the updateListener (built with the view) reach armSuppress (defined later in the same
   // effect) so undo/redo can reuse the click scroll-freeze guard — see the updateListener below.
   const armSuppressRef = useRef<(() => void) | null>(null);
+  const endGuardRef = useRef<(() => void) | null>(null);
 
   // Circuit breaker: if this doc was full-rendered and the layout took too long, tell the
   // host so it lowers + persists the threshold (next doc this size virtualizes instead).
@@ -349,7 +355,13 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
           lineNumbersCompartment.current.of(showEditorLineNumbers ? lineNumbers() : []),
           activeLineCompartment.current.of(activeHighlight === "line" ? highlightActiveLine() : []),
           EditorView.lineWrapping,
-          markdown({ base: markdownLanguage, codeLanguages: languages }),
+          // CJK 友好强调与删除线（**限制：**硬链接、~~删除：~~中文 之类；与预览的
+          // remark-cjk-friendly / remark-cjk-friendly-gfm-strikethrough 同规格）
+          markdown({
+            base: markdownLanguage,
+            codeLanguages: languages,
+            extensions: [cjkFriendlyEmphasis, cjkFriendlyStrikethrough],
+          }),
           codeFoldingExtension,
           // Image paste/drop (parity with edit mode). Only claims the event when image files are
           // present — normal text paste/drop and DnD fall through to CodeMirror untouched. The save
@@ -431,16 +443,15 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
     // Circuit breaker: if the initial full-render was slow, ask the host to back off.
     reportIfSlow(value, mountStart);
 
-    // Root fix for the "click-fly": a plain pointer click must never scroll the viewport, but
-    // CM6 dispatches the click's selection with scrollIntoView:true and its measure loop scrolls
-    // to a stale (top-ish) cursor coord — deferred until heights settle, so any JS time-window /
-    // scrollTop-pin loses the race. Instead we set `view._noClickScroll` on mousedown; the
-    // patched CM6 measure() (see patches/@codemirror+view) drops BOTH scroll-write paths (the
-    // pending scrollTarget AND the height-anchor correction) while it is set, no matter how many
-    // measures later they fire. The guard is cleared on the next genuine wheel/keydown (so the
-    // user can scroll/type and have the cursor revealed normally) with a fallback timeout so it
-    // never sticks. (Diagnosed via a scrollTop-setter stack trace: writer was scrollIntoView
-    // ←measure, NOT a height-estimate error — estimates are accurate after the CJK height patch.)
+    // Click guard: a plain pointer click must never scroll the viewport. On mousedown we set
+    // `view._noClickScroll`; while it is set the patched CM6 measure() (patches/@codemirror+view)
+    // drops any pending scrollTarget. (A plain text click in CM6 6.43 carries no scrollIntoView —
+    // the old note here claimed it did; the guard stays as a net for other paths.) CM6's
+    // height-anchor correction is NOT suppressed: it is what keeps the clicked text still when
+    // content above the viewport changes height, and suppressing it turned every such change into
+    // a visible jump (2026-11 harness: 436px). Instead it reports each correction through
+    // `_onAnchorCorrect` so the scroll-freeze below pins the corrected position. The guard clears
+    // on keydown, on an explicit app scroll (outline jump), or after 1.5s.
     const setNoClickScroll = (on: boolean) => {
       (view as unknown as { _noClickScroll?: boolean })._noClickScroll = on;
     };
@@ -471,6 +482,16 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       clearTimer = window.setTimeout(() => setNoClickScroll(false), 1500);
     };
     armSuppressRef.current = armSuppress; // updateListener (undo/redo) reuses this guard
+    endGuardRef.current = () => endGuard();
+    // CM6's scroll-anchor correction (content above the viewport changed height) is a legitimate
+    // scroll that keeps the visible text still; the patched measure() reports it here so the
+    // freeze pins the corrected position instead of dragging the page back by that height.
+    (view as unknown as { _onAnchorCorrect?: (diff: number) => void })._onAnchorCorrect = (
+      diff: number,
+    ) => {
+      if (Date.now() < pinUntil) pinTop += diff;
+    };
+    const disposeCatapultProbe = attachCatapultProbe(view);
     const endGuard = () => {
       window.clearTimeout(clearTimer);
       setNoClickScroll(false);
@@ -537,7 +558,9 @@ export const LiveEditor = forwardRef<LiveEditorHandle, LiveEditorProps>(function
       view.contentDOM.removeEventListener("live-insert-table", onInsertTable);
       window.clearTimeout(clearTimer);
       if (pinRaf) cancelAnimationFrame(pinRaf);
+      disposeCatapultProbe();
       armSuppressRef.current = null;
+      endGuardRef.current = null;
       view.destroy();
       viewRef.current = null;
     };

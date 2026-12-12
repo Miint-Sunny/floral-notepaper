@@ -17,6 +17,7 @@ import {
   unescapeMarkdown,
 } from "../imageSizing";
 import DOMPurify from "dompurify";
+import { getImageHeight, imageHeightKey, setImageHeight } from "./imageHeightCache";
 
 const COPY_ICON =
   '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
@@ -441,15 +442,12 @@ function nodeRangeNear(
 }
 
 /**
- * Rendered image heights by resolved src + width spec, feeding `estimatedHeight` so an off-screen
- * image line is not under-estimated to one text line — the same anti-teleport lever as code blocks
- * and tables (task #8). CM6 consumes inline widgets' estimatedHeight too (its height map raises a
- * line's estimate for any widget ≥5px). Session-scoped; repopulated on first render.
+ * Rendered image heights by resolved src + width spec (persisted in localStorage via bounded
+ * LRU), feeding `estimatedHeight` so an off-screen image line is not under-estimated to one text
+ * line even on cold launch — the same anti-teleport lever as code blocks and tables (task #8). CM6
+ * consumes inline widgets' estimatedHeight too (its height map raises a line's estimate for any
+ * widget ≥5px).
  */
-const imageHeightCache = new Map<string, number>();
-function imageHeightKey(resolvedSrc: string, widthPx: number | null): string {
-  return `${resolvedSrc}|${widthPx ?? "auto"}`;
-}
 
 /**
  * Track an image's contribution to its line's height, and — critically — tell CM6 to RE-MEASURE
@@ -473,24 +471,36 @@ function trackImageHeight(
   root: HTMLElement,
   key: string,
 ): void {
-  const cached = imageHeightCache.get(key);
+  const cached = getImageHeight(key);
   if (cached != null && cached > 0) {
     // The cache holds the root's margin-box; the root wraps the img tightly, so pre-sizing the
-    // img to (cached − margins) reproduces the loaded layout.
+    // img to (cached − margins) reproduces the loaded layout. When toDOM() calls us before CM6
+    // inserts `root` into the document, getComputedStyle returns 0 margin; refine on a microtask
+    // right after CM6 mounts it (before paint and rAF measure).
     img.style.height = `${Math.max(1, Math.round(cached - rootVerticalMargins(root)))}px`;
+    if (!root.isConnected) {
+      queueMicrotask(() => {
+        if (root.isConnected && img.style.height) {
+          const m = rootVerticalMargins(root);
+          if (m > 0) img.style.height = `${Math.max(1, Math.round(cached - m))}px`;
+        }
+      });
+    }
   }
-  const settle = () => {
+  const settle = (shouldCache: boolean) => {
     img.style.height = "";
-    const h = root.getBoundingClientRect().height + rootVerticalMargins(root);
-    if (h > 0) imageHeightCache.set(key, h);
+    if (shouldCache) {
+      const h = root.getBoundingClientRect().height + rootVerticalMargins(root);
+      if (h > 0) setImageHeight(key, h);
+    }
     try {
       view.requestMeasure();
     } catch {
-      // view torn down before the load landed — nothing to re-measure
+      // view torn down before the load/error landed — nothing to re-measure
     }
   };
-  img.addEventListener("load", settle);
-  img.addEventListener("error", settle);
+  img.addEventListener("load", () => settle(true));
+  img.addEventListener("error", () => settle(false));
 }
 
 /** Vertical margins of the widget root (they push following lines but sit outside its rect). */
@@ -597,7 +607,7 @@ export class ImageWidget extends WidgetType {
   }
   /** Markdown images carry no width — keyed as "auto" (the rendered, 60%-capped height). */
   get estimatedHeight() {
-    return imageHeightCache.get(imageHeightKey(this.resolvedSrc, null)) ?? -1;
+    return getImageHeight(imageHeightKey(this.resolvedSrc, null)) ?? -1;
   }
   toDOM(view: EditorView) {
     const wrap = document.createElement("span");
@@ -608,7 +618,8 @@ export class ImageWidget extends WidgetType {
     img.src = resolved;
     img.alt = unescapeMarkdown(this.alt);
     if (this.title) img.title = unescapeMarkdown(this.title);
-    img.loading = "lazy";
+    // No loading="lazy": CM6 only renders lines near the viewport anyway, and a deferred decode
+    // grows the line after CM6 measured it — one more late height change under the reader.
     img.className = "cm-md-image";
     trackImageHeight(view, img, wrap, imageHeightKey(resolved, null));
     wrap.appendChild(img);
@@ -668,20 +679,41 @@ export function tableRangeAt(view: EditorView, pos: number): { from: number; to:
   return { from: doc.lineAt(node.from).from, to: doc.lineAt(Math.min(node.to, doc.length)).to };
 }
 
-/** Read the whole editable table back from the DOM into a model. `aligns` is passed through from
- *  the current source (cells don't carry alignment text). Uses `innerText`, not `textContent`: a
- *  multi-line paste makes WebKit insert `<br>`/`<div>`, and `textContent` would flatten `a<br>b`
- *  into `ab` (silently merging two lines); `innerText` yields `a\nb`, which `escapeCell` then
- *  collapses to a space — cells are single-line, so the boundary is kept, not lost. */
-function tableModelFromDOM(wrap: HTMLElement, aligns: TableAlign[]): TableModel {
+/** WebKit inserts U+00A0 (no-break space) where the user typed a plain space in several typing
+ *  positions (cell end, doubled spaces) — `white-space: pre-wrap` prevents most of it, but the
+ *  commit path must not serialize whatever remains into the file. GFM cell semantics are plain
+ *  spaces, so normalize; `parseTableModel`'s edge trim then drops the trailing ones. */
+function normalizeCellText(text: string): string {
+  return text.replace(/\u00A0/g, " ");
+}
+
+/** Text to serialize for one cell. A cell the user did not edit reads back (NBSP-normalized)
+ *  equal to its current source text → keep that source text verbatim, so a U+00A0 the file
+ *  already has in an UNTOUCHED cell survives the whole-table rewrite; only edited cells are
+ *  normalized. Both sides are normalized before comparing, so this holds even where `innerText`
+ *  reports an NBSP as a plain space. */
+function cellTextFromDOM(cell: HTMLElement, current: string | undefined): string {
+  const typed = normalizeCellText(cell.innerText ?? "");
+  return current !== undefined && typed === normalizeCellText(current) ? current : typed;
+}
+
+/** Read the whole editable table back from the DOM into a model. `current` is the table parsed
+ *  from the current source: its aligns pass through (cells don't carry alignment text) and its
+ *  cell texts keep untouched cells byte-exact (`cellTextFromDOM`). Uses `innerText`, not
+ *  `textContent`: a multi-line paste makes WebKit insert `<br>`/`<div>`, and `textContent` would
+ *  flatten `a<br>b` into `ab` (silently merging two lines); `innerText` yields `a\nb`, which
+ *  `escapeCell` then collapses to a space — cells are single-line, so the boundary is kept. */
+function tableModelFromDOM(wrap: HTMLElement, current: TableModel): TableModel {
+  const { aligns } = current;
   const table = wrap.querySelector("table");
   if (!table) return { header: [], aligns, rows: [] };
-  const header = Array.from(
-    table.querySelectorAll<HTMLElement>("thead th"),
-    (c) => c.innerText ?? "",
+  const header = Array.from(table.querySelectorAll<HTMLElement>("thead th"), (c, col) =>
+    cellTextFromDOM(c, current.header[col]),
   );
-  const rows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"), (tr) =>
-    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td) => td.innerText ?? ""),
+  const rows = Array.from(table.querySelectorAll<HTMLElement>("tbody tr"), (tr, row) =>
+    Array.from(tr.querySelectorAll<HTMLElement>("td"), (td, col) =>
+      cellTextFromDOM(td, current.rows[row]?.[col]),
+    ),
   );
   return { header, aligns, rows };
 }
@@ -893,6 +925,80 @@ export function restoreCellFocus(
 }
 
 /**
+ * Returns the document start offset of each non-empty line in `source` (matching `parseTableModel`'s
+ * `line.trim().length > 0` filter so `[0]` is the header, `[1]` the separator, and `[2 + r]` body row `r`).
+ */
+export function tableRowOffsets(source: string, baseFrom: number): number[] {
+  const offsets: number[] = [];
+  let pos = baseFrom;
+  for (const line of source.split("\n")) {
+    if (line.trim().length > 0) {
+      offsets.push(pos);
+    }
+    pos += line.length + 1;
+  }
+  return offsets;
+}
+
+/**
+ * Maps a vertical click ratio (`[0, 1]`) inside a tall read-only block widget to the line-start
+ * document offset inside `source` for multi-line blocks; single-line blocks return `baseFrom`.
+ */
+export function sourceOffsetAtRatio(source: string, baseFrom: number, ratio: number): number {
+  const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
+  const lines = source.split("\n");
+  if (lines.length > 1) {
+    const targetIdx = Math.min(lines.length - 1, Math.floor(clamped * lines.length));
+    let pos = baseFrom;
+    for (let i = 0; i < targetIdx; i++) {
+      pos += lines[i].length + 1;
+    }
+    return pos;
+  }
+  return baseFrom;
+}
+
+/**
+ * When a tall read-only block widget whose top was scrolled above the viewport swaps to raw source,
+ * CM6's scrollAnchor stays anchored on the block's top above the viewport and does not adjust
+ * scrollTop if the clicked lower line shifts vertically. Wait one rAF so CM6 finishes its own
+ * measure/scrollAnchor pass for any height changes above the block first (preventing CM6's
+ * scrollAnchor from double-adding its offset on top of ours), then measure the new caret line
+ * and shift scrollTop (updating scroll-freeze via `_onAnchorCorrect`) so the clicked row stays
+ * at `clickedY`.
+ */
+function keepClickedPosOnScreen(
+  view: EditorView,
+  pos: number,
+  clickedY: number,
+  wasTopOffscreen: boolean,
+): void {
+  if (!wasTopOffscreen) return;
+  requestAnimationFrame(() => {
+    if (!view.dom.isConnected) return;
+    view.requestMeasure({
+      read(v) {
+        try {
+          const c = v.coordsAtPos(pos);
+          return c ? c.top - clickedY : null;
+        } catch {
+          return null;
+        }
+      },
+      write(delta, v) {
+        if (delta == null || Math.abs(delta) <= 2) return;
+        const prev = v.scrollDOM.scrollTop;
+        v.scrollDOM.scrollTop = Math.max(0, prev + delta);
+        const actual = v.scrollDOM.scrollTop - prev;
+        if (Math.abs(actual) > 0.5) {
+          (v as unknown as { _onAnchorCorrect?: (d: number) => void })._onAnchorCorrect?.(actual);
+        }
+      },
+    });
+  });
+}
+
+/**
  * Renders a GFM pipe table via the fuzz-hardened `tableModel` (the same parse/serialize for both
  * render and edit — no duplicate parser). Reports an `estimatedHeight` so an off-screen table is
  * not under-estimated to ~0 — the same anti-jump lever as `CodeBlockWidget` (task #8).
@@ -958,7 +1064,17 @@ export class TableWidget extends WidgetType {
       // separator row only) → reconcile textAlign too, else the menu action wouldn't show.
       const align = model.aligns[col];
       cell.style.textAlign = align ?? "";
-      if (cell.textContent === text) return; // already matches (the normal-typing no-op)
+      // The FOCUSED cell is compared edge-whitespace-tolerantly: the model trims cell edges (GFM
+      // ignores them) while the browser keeps what was typed (incl. WebKit's U+00A0 stand-in), so a
+      // strict compare would reset the cell under the caret during normal typing — the "cell-end
+      // space is swallowed / NBSP lands in the file" bug. NBSP counts as a space and leading/
+      // trailing whitespace is ignored on both sides; only genuinely different content (undo or an
+      // external change) still resets. Non-focused cells keep the strict sync below.
+      const same =
+        cell === active
+          ? normalizeCellText(cell.textContent ?? "").trim() === text.trim()
+          : cell.textContent === text;
+      if (same) return;
       if (cell === active) {
         // The focused cell's DOM differs from the model. During the user's own typing the commit
         // serializes from this DOM, so model === DOM and we returned above. Reaching here means an
@@ -1013,16 +1129,19 @@ export class TableWidget extends WidgetType {
     const aligns = model.aligns;
     const table = document.createElement("table");
     table.className = "cm-md-table";
+    const rowOffsets = !this.editable ? tableRowOffsets(this.source, this.from) : null;
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
+    if (rowOffsets) headRow.dataset.from = String(rowOffsets[0] ?? this.from);
     model.header.forEach((cell, i) =>
       headRow.appendChild(this.makeCell("th", cell, aligns[i] ?? null)),
     );
     thead.appendChild(headRow);
     table.appendChild(thead);
     const tbody = document.createElement("tbody");
-    model.rows.forEach((row) => {
+    model.rows.forEach((row, r) => {
       const tr = document.createElement("tr");
+      if (rowOffsets) tr.dataset.from = String(rowOffsets[2 + r] ?? this.from);
       model.header.forEach((_, i) =>
         tr.appendChild(this.makeCell("td", row[i] ?? "", aligns[i] ?? null)),
       );
@@ -1033,11 +1152,31 @@ export class TableWidget extends WidgetType {
 
     if (!this.editable) {
       wrap.addEventListener("mousedown", (event) => {
+        const wrapRect = wrap.getBoundingClientRect();
+        const scRect = view.scrollDOM.getBoundingClientRect();
+        const wasTopOffscreen = wrapRect.top < scRect.top;
+        let baseFrom = this.from;
+        try {
+          baseFrom = view.posAtDOM(wrap);
+        } catch {
+          // fall back to construction-time offset
+        }
+        const row = (event.target as HTMLElement | null)?.closest("tr") as HTMLElement | null;
+        const rowFrom = row?.dataset.from ? Number(row.dataset.from) : Number.NaN;
+        const rawPos = Number.isFinite(rowFrom)
+          ? rowFrom + (baseFrom - this.from)
+          : sourceOffsetAtRatio(
+              this.source,
+              baseFrom,
+              wrapRect.height > 0 ? (event.clientY - wrapRect.top) / wrapRect.height : 0,
+            );
+        const pos = Math.min(view.state.doc.length, Math.max(0, rawPos));
         event.preventDefault();
-        // No scrollIntoView (see CodeBlockWidget): the table is already on-screen; the
-        // scroll-anchor guard keeps the click point stable.
-        view.dispatch({ selection: { anchor: this.from } });
+        // No scrollIntoView (see CodeBlockWidget): the table is already on-screen; keep the
+        // clicked line anchored at clickedY if the widget top was scrolled out of view.
+        view.dispatch({ selection: { anchor: pos } });
         view.focus();
+        keepClickedPosOnScreen(view, pos, event.clientY, wasTopOffscreen);
       });
       return wrap;
     }
@@ -1047,25 +1186,23 @@ export class TableWidget extends WidgetType {
   /** Attach the Level B edit handlers (delegated on the wrap; input/composition bubble). */
   private wireEditing(view: EditorView, wrap: HTMLElement): void {
     let composing = false;
-    // Resolve the table's CURRENT source range + column alignments fresh on every commit/append.
-    // Aligns must NOT be captured in this closure: the "set column align" command edits only the
-    // separator row and applies via updateDOM (no rebuild → this closure keeps living), so a
-    // captured aligns would go stale and silently rewrite the alignment back to the old value on
-    // the next cell edit or add-row — corrupting the user's file.
-    const currentTable = (): { range: { from: number; to: number }; aligns: TableAlign[] } => {
+    // Resolve the table's CURRENT source range + model (column alignments, cell texts) fresh on
+    // every commit/append. The model must NOT be captured in this closure: the "set column align"
+    // command edits only the separator row and applies via updateDOM (no rebuild → this closure
+    // keeps living), so a captured aligns would go stale and silently rewrite the alignment back to
+    // the old value on the next cell edit or add-row — corrupting the user's file.
+    const currentTable = (): { range: { from: number; to: number }; model: TableModel } => {
       const range = tableRangeAt(view, view.posAtDOM(wrap)) ?? {
         from: this.from,
         to: this.from + this.source.length,
       };
-      const aligns =
-        parseTableModel(view.state.doc.sliceString(range.from, range.to))?.aligns ??
-        this.model?.aligns ??
-        [];
-      return { range, aligns };
+      const model = parseTableModel(view.state.doc.sliceString(range.from, range.to)) ??
+        this.model ?? { header: [], aligns: [], rows: [] };
+      return { range, model };
     };
     const commit = () => {
-      const { range, aligns } = currentTable();
-      const next = serializeTable(tableModelFromDOM(wrap, aligns));
+      const { range, model } = currentTable();
+      const next = serializeTable(tableModelFromDOM(wrap, model));
       // No-op guard: skip the dispatch (and its undo entry) when nothing changed.
       if (view.state.doc.sliceString(range.from, range.to) === next) return;
       // userEvent input.type → merges consecutive keystrokes into one undo step and marks the
@@ -1283,7 +1420,6 @@ function renderHtmlFragment(
   for (const img of frag.querySelectorAll("img")) {
     const raw = img.getAttribute("src");
     if (raw) img.setAttribute("src", resolveImageSrc(raw));
-    img.loading = "lazy";
   }
   return frag;
 }
@@ -1293,7 +1429,7 @@ function imgOnlyHtmlEstimatedHeight(source: string, resolve: (src: string) => st
   if (!isImageOnlyHtml(source)) return -1;
   const info = parseImgTag(source);
   if (!info) return -1;
-  return imageHeightCache.get(imageHeightKey(resolve(info.src), info.widthPx)) ?? -1;
+  return getImageHeight(imageHeightKey(resolve(info.src), info.widthPx)) ?? -1;
 }
 
 /**
@@ -1378,13 +1514,28 @@ export class HtmlBlockWidget extends WidgetType {
     const wrap = document.createElement("div");
     wrap.className = "cm-md-html-block";
     wrap.appendChild(renderHtmlFragment(this.source, this.resolveImageSrc));
-    // Read-only: clicking anywhere drops the cursor into the raw HTML source (swap-to-source),
-    // mirroring TableWidget. No scrollIntoView — the block is already on-screen. (The resize
-    // handle stops its own mousedown, so a drag never triggers the swap.)
+    // Read-only: clicking drops the cursor at the row corresponding to the click position
+    // instead of always jumping to `this.from` (which sits off-screen for tall blocks).
+    // The resize handle stops its own mousedown, so a drag never triggers the swap.
     wrap.addEventListener("mousedown", (event) => {
+      const wrapRect = wrap.getBoundingClientRect();
+      const scRect = view.scrollDOM.getBoundingClientRect();
+      const wasTopOffscreen = wrapRect.top < scRect.top;
+      let baseFrom = this.from;
+      try {
+        baseFrom = view.posAtDOM(wrap);
+      } catch {
+        // fall back to construction-time offset
+      }
+      const ratio = wrapRect.height > 0 ? (event.clientY - wrapRect.top) / wrapRect.height : 0;
+      const pos = Math.min(
+        view.state.doc.length,
+        Math.max(0, sourceOffsetAtRatio(this.source, baseFrom, ratio)),
+      );
       event.preventDefault();
-      view.dispatch({ selection: { anchor: this.from } });
+      view.dispatch({ selection: { anchor: pos } });
       view.focus();
+      keepClickedPosOnScreen(view, pos, event.clientY, wasTopOffscreen);
     });
     wireImgOnlyHtml(view, wrap, this.source, this.resolveImageSrc, this.resizable, ["HTMLBlock"]);
     return wrap;
@@ -1416,7 +1567,10 @@ export class HtmlInlineWidget extends WidgetType {
     wireImgOnlyHtml(view, span, this.source, this.resolveImageSrc, this.resizable, ["HTMLTag"]);
     return span;
   }
-  ignoreEvent() {
-    return true;
+  ignoreEvent(event: Event) {
+    // Same as ImageWidget: let CM6 place the caret for a mousedown on this contenteditable=false
+    // island instead of WKWebView's native island heuristic (which lands lower-half clicks on the
+    // next line). The resize handle stops its own mousedown, so dragging is unaffected.
+    return event.type !== "mousedown";
   }
 }

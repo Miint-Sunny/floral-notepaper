@@ -3,6 +3,8 @@ import type { InputHTMLAttributes } from "react";
 import { useTranslation } from "react-i18next";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeSlug from "rehype-slug";
@@ -180,7 +182,17 @@ const TaskListContext = createContext<((offset: number, checked: boolean) => voi
   undefined,
 );
 
-const remarkPluginsBase = [remarkGfm, remarkAlerts];
+// CJK 友好强调与删除线（**限制：**硬链接、~~删除：~~中文 之类全角标点紧邻汉字的情况）；与即时
+// 模式 lezer 侧的 cjkFriendlyEmphasis / cjkFriendlyStrikethrough（liveEditor/cjkEmphasis.ts）
+// 同一规格，两侧解析保持一致。两个插件都要放在 remarkGfm 之后。
+// 删除线只认 `~~`：与即时模式、Typora、Obsidian 一致，中文范围写法 `1~2 天，3~5 人` 也不会
+// 被误划线。两个删除线插件各自都会识别 `~`，所以 singleTilde: false 两处都要传，少一处就会回来。
+const remarkPluginsBase = [
+  [remarkGfm, { singleTilde: false }],
+  remarkAlerts,
+  remarkCjkFriendly,
+  [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }],
+];
 
 // react-markdown's defaultUrlTransform empties every scheme outside http(s)/mailto/… — which
 // kills legitimate img srcs this app must load (data: pasted images, file:, tauri asset:).

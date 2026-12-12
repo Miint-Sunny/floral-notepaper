@@ -512,7 +512,12 @@ export function livePreview(options: LivePreviewOptions): Extension {
       // A code grammar finished loading → rebuild so inactive code widgets re-render
       // with syntax colours (see codeHighlight.ensureLanguage).
       const grammarLoaded = tr.effects.some((e) => e.is(codeLangLoaded));
-      if (tr.docChanged || tr.selection || foldChanged || grammarLoaded || forced) {
+      // The markdown parser covers a long note in background chunks after load. Without this the
+      // newly parsed region kept the decorations built from the partial tree (raw headings,
+      // unrendered code blocks) until the next click, which then rebuilt the whole note at once —
+      // every height estimate above the viewport moved under the cursor (a click-time catapult).
+      const treeChanged = syntaxTree(tr.state) !== syntaxTree(tr.startState);
+      if (tr.docChanged || tr.selection || foldChanged || grammarLoaded || treeChanged || forced) {
         return buildDecorations(tr.state, options);
       }
       return value;
