@@ -40,7 +40,7 @@ describe("tall read-only block click targeting", () => {
     ]);
   });
 
-  it("sourceOffsetAtRatio maps ratios for multi-line and single-line blocks with clamping", () => {
+  it("sourceOffsetAtRatio maps multi-line ratios to line starts and returns baseFrom for single-line blocks", () => {
     const multi = "<tr>1</tr>\n<tr>2</tr>\n<tr>3</tr>\n<tr>4</tr>";
     expect(sourceOffsetAtRatio(multi, 50, -0.5)).toBe(50);
     expect(sourceOffsetAtRatio(multi, 50, 0)).toBe(50);
@@ -48,10 +48,10 @@ describe("tall read-only block click targeting", () => {
     expect(sourceOffsetAtRatio(multi, 50, 1)).toBe(50 + multi.indexOf("<tr>4</tr>"));
     expect(sourceOffsetAtRatio(multi, 50, 2)).toBe(50 + multi.indexOf("<tr>4</tr>"));
 
-    const single = "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>";
+    const single = '<img src="test.png" alt="photo">';
     expect(sourceOffsetAtRatio(single, 10, 0)).toBe(10);
-    expect(sourceOffsetAtRatio(single, 10, 0.5)).toBe(10 + Math.round(0.5 * single.length));
-    expect(sourceOffsetAtRatio(single, 10, 1)).toBe(10 + single.length);
+    expect(sourceOffsetAtRatio(single, 10, 0.5)).toBe(10);
+    expect(sourceOffsetAtRatio(single, 10, 1)).toBe(10);
   });
 
   it("clicking a body row in an ambiguous read-only TableWidget lands on that row instead of block start", () => {
@@ -108,5 +108,33 @@ describe("tall read-only block click targeting", () => {
     const expectedPos = htmlFrom + htmlSrc.indexOf(expectedLine);
     expect(view.state.selection.main.head).toBe(expectedPos);
     expect(view.state.selection.main.head).toBeGreaterThan(htmlFrom);
+  });
+
+  it("clicking the lower half of a single-line HtmlBlockWidget lands at block start", () => {
+    const htmlSrc = '<img src="https://example.com/photo.png" alt="photo">';
+    const doc = `Intro paragraph.\n\n${htmlSrc}\n\nOutro.`;
+    const htmlFrom = doc.indexOf(htmlSrc);
+    const view = mount(doc, true);
+
+    const wrap = view.dom.querySelector(".cm-md-html-block") as HTMLElement | null;
+    expect(wrap).not.toBeNull();
+    wrap!.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 400,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    wrap!.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: 50, clientY: 300 }),
+    );
+
+    expect(view.state.selection.main.head).toBe(htmlFrom);
   });
 });

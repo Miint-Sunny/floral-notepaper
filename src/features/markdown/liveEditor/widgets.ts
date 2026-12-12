@@ -487,18 +487,20 @@ function trackImageHeight(
       });
     }
   }
-  const settle = () => {
+  const settle = (shouldCache: boolean) => {
     img.style.height = "";
-    const h = root.getBoundingClientRect().height + rootVerticalMargins(root);
-    if (h > 0) setImageHeight(key, h);
+    if (shouldCache) {
+      const h = root.getBoundingClientRect().height + rootVerticalMargins(root);
+      if (h > 0) setImageHeight(key, h);
+    }
     try {
       view.requestMeasure();
     } catch {
-      // view torn down before the load landed — nothing to re-measure
+      // view torn down before the load/error landed — nothing to re-measure
     }
   };
-  img.addEventListener("load", settle);
-  img.addEventListener("error", settle);
+  img.addEventListener("load", () => settle(true));
+  img.addEventListener("error", () => settle(false));
 }
 
 /** Vertical margins of the widget root (they push following lines but sit outside its rect). */
@@ -939,9 +941,8 @@ export function tableRowOffsets(source: string, baseFrom: number): number[] {
 }
 
 /**
- * Maps a vertical click ratio (`[0, 1]`) inside a tall read-only block widget to an approximate
- * document offset inside `source` (line-start for multi-line blocks, proportional char offset for
- * single-line blocks such as minified HTML tables).
+ * Maps a vertical click ratio (`[0, 1]`) inside a tall read-only block widget to the line-start
+ * document offset inside `source` for multi-line blocks; single-line blocks return `baseFrom`.
  */
 export function sourceOffsetAtRatio(source: string, baseFrom: number, ratio: number): number {
   const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
@@ -954,7 +955,7 @@ export function sourceOffsetAtRatio(source: string, baseFrom: number, ratio: num
     }
     return pos;
   }
-  return baseFrom + Math.round(clamped * source.length);
+  return baseFrom;
 }
 
 /**

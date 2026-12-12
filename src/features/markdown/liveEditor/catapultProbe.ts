@@ -78,13 +78,57 @@ function hasVersionInUA(): boolean {
   return typeof navigator !== "undefined" && /Version\//.test(navigator.userAgent);
 }
 
+interface ProbeEntry {
+  view: EditorView;
+  isActive: () => boolean;
+  activate: () => void;
+  deactivate: () => void;
+  lastFocusedAt: number;
+}
+
+const probeEntries = new Set<ProbeEntry>();
+let activeEntry: ProbeEntry | null = null;
+let moduleKeydownBound = false;
+let focusSeq = 0;
+
+function pickShortcutTarget(): ProbeEntry | null {
+  const connected = [...probeEntries].filter((entry) => entry.view.dom.isConnected);
+  if (connected.length === 0) return null;
+  const focused = connected.find((entry) => entry.view.hasFocus);
+  if (focused) return focused;
+  if (activeEntry && activeEntry.view.dom.isConnected) return activeEntry;
+  let fallback = connected[connected.length - 1];
+  for (const entry of connected) {
+    if (entry.lastFocusedAt > fallback.lastFocusedAt) fallback = entry;
+  }
+  return fallback;
+}
+
+function onModuleShortcut(event: KeyboardEvent): void {
+  const mod = event.metaKey || event.ctrlKey;
+  if (!mod || !event.altKey || !event.shiftKey) return;
+  if (event.code !== "KeyD" && event.key.toLowerCase() !== "d") return;
+  const target = pickShortcutTarget();
+  if (!target) return;
+  event.preventDefault();
+  if (target.isActive()) {
+    writeFlag(CATAPULT_PROBE_ENABLED_KEY, false);
+    target.deactivate();
+  } else {
+    writeFlag(CATAPULT_PROBE_ENABLED_KEY, true);
+    target.activate();
+  }
+}
+
 /**
  * Attaches an opt-in, default-off real-device diagnostic overlay (`Cmd+Option+Shift+D` /
  * `Ctrl+Alt+Shift+D`, or `localStorage["floral.debug.catapultProbe"] === "1"`). When inactive it
- * adds zero DOM nodes, zero property overrides, and zero per-frame work. When active it monitors
- * `scrollTop` writes (with stack), `.cm-gap` mutations, `HeightOracle.refresh()`,
- * `_onAnchorCorrect()`, guard-window wheel behavior, and exposes runtime A/B switches for
- * anchor compensation (`_debugSkipAnchor`) and P4 (`__floralDisableP4`).
+ * adds zero DOM nodes, zero property overrides, and zero per-frame work, keeping only a single
+ * module-level `keydown` shortcut listener (plus `focusin` per mounted view) that targets the
+ * currently focused editor. When active it monitors `scrollTop` writes (with stack), `.cm-gap`
+ * mutations, `HeightOracle.refresh()`, `_onAnchorCorrect()`, guard-window wheel behavior, and
+ * exposes runtime A/B switches for anchor compensation (`_debugSkipAnchor`) and P4
+ * (`__floralDisableP4`).
  */
 export function attachCatapultProbe(view: EditorView): () => void {
   const pView = view as ProbeView;
@@ -92,10 +136,15 @@ export function attachCatapultProbe(view: EditorView): () => void {
 
   let active = false;
   let teardownActive: (() => void) | null = null;
+  let entry: ProbeEntry;
 
   const activate = () => {
     if (active) return;
+    if (activeEntry && activeEntry !== entry) {
+      activeEntry.deactivate();
+    }
     active = true;
+    activeEntry = entry;
 
     let skipAnchor = readFlag(CATAPULT_PROBE_SKIP_ANCHOR_KEY);
     let disableP4 = readFlag(CATAPULT_PROBE_DISABLE_P4_KEY);
@@ -477,6 +526,7 @@ export function attachCatapultProbe(view: EditorView): () => void {
 
     teardownActive = () => {
       active = false;
+      if (activeEntry === entry) activeEntry = null;
       if (rafId) cancelAnimationFrame(rafId);
       for (const timer of wheelTimers) window.clearTimeout(timer);
       wheelTimers.clear();
@@ -499,27 +549,35 @@ export function attachCatapultProbe(view: EditorView): () => void {
     teardownActive?.();
   };
 
-  const onShortcut = (event: KeyboardEvent) => {
-    const mod = event.metaKey || event.ctrlKey;
-    if (!mod || !event.altKey || !event.shiftKey) return;
-    if (event.code !== "KeyD" && event.key.toLowerCase() !== "d") return;
-    event.preventDefault();
-    if (active) {
-      writeFlag(CATAPULT_PROBE_ENABLED_KEY, false);
-      deactivate();
-    } else {
-      writeFlag(CATAPULT_PROBE_ENABLED_KEY, true);
-      activate();
-    }
+  entry = {
+    view,
+    isActive: () => active,
+    activate,
+    deactivate,
+    lastFocusedAt: view.hasFocus ? ++focusSeq : 0,
   };
 
-  window.addEventListener("keydown", onShortcut, true);
-  if (readFlag(CATAPULT_PROBE_ENABLED_KEY)) {
+  const onFocusIn = () => {
+    entry.lastFocusedAt = ++focusSeq;
+  };
+  view.dom.addEventListener("focusin", onFocusIn, true);
+  probeEntries.add(entry);
+  if (!moduleKeydownBound) {
+    window.addEventListener("keydown", onModuleShortcut, true);
+    moduleKeydownBound = true;
+  }
+
+  if (readFlag(CATAPULT_PROBE_ENABLED_KEY) && !activeEntry) {
     activate();
   }
 
   return () => {
-    window.removeEventListener("keydown", onShortcut, true);
+    view.dom.removeEventListener("focusin", onFocusIn, true);
     deactivate();
+    probeEntries.delete(entry);
+    if (probeEntries.size === 0 && moduleKeydownBound) {
+      window.removeEventListener("keydown", onModuleShortcut, true);
+      moduleKeydownBound = false;
+    }
   };
 }

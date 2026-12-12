@@ -51,6 +51,7 @@ afterEach(() => {
     item.dispose();
     item.view.destroy();
   }
+  vi.restoreAllMocks();
   delete (globalThis as { __floralDisableP4?: boolean }).__floralDisableP4;
 });
 
@@ -118,5 +119,49 @@ describe("catapultProbe opt-in debug overlay", () => {
     expect(Object.prototype.hasOwnProperty.call(view.scrollDOM, "scrollTop")).toBe(false);
     expect((view as { _debugSkipAnchor?: boolean })._debugSkipAnchor).toBe(false);
     expect((globalThis as { __floralDisableP4?: boolean }).__floralDisableP4).toBe(false);
+  });
+
+  it("registers only one window keydown listener across multiple editors and targets only the focused one", () => {
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const first = mountEditor("Editor 1\nLine 2");
+    const second = mountEditor("Editor 2");
+
+    const keydownAdds = addSpy.mock.calls.filter(([type]) => type === "keydown");
+    expect(keydownAdds).toHaveLength(1);
+
+    Object.defineProperty(first.view, "hasFocus", { get: () => true, configurable: true });
+    Object.defineProperty(second.view, "hasFocus", { get: () => false, configurable: true });
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        metaKey: true,
+        altKey: true,
+        shiftKey: true,
+        key: "D",
+        code: "KeyD",
+        bubbles: true,
+      }),
+    );
+
+    const panels = document.querySelectorAll(".cm-t11-probe-panel");
+    expect(panels).toHaveLength(1);
+    expect(Object.prototype.hasOwnProperty.call(second.view.scrollDOM, "scrollTop")).toBe(false);
+    expect((second.view as { _debugSkipAnchor?: boolean })._debugSkipAnchor).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(first.view.scrollDOM, "scrollTop")).toBe(true);
+    expect(panels[0].textContent).toContain("lines:2");
+
+    // Second shortcut closes the focused editor's single panel and resets flags.
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        metaKey: true,
+        altKey: true,
+        shiftKey: true,
+        key: "D",
+        code: "KeyD",
+        bubbles: true,
+      }),
+    );
+    expect(document.querySelectorAll(".cm-t11-probe-panel")).toHaveLength(0);
+    expect(Object.prototype.hasOwnProperty.call(first.view.scrollDOM, "scrollTop")).toBe(false);
   });
 });

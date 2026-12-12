@@ -9,11 +9,15 @@
 
 export const IMAGE_HEIGHT_CACHE_STORAGE_KEY = "floral.live.imageHeightCache.v1";
 export const MAX_IMAGE_HEIGHT_CACHE_ENTRIES = 200;
+export const IMAGE_HEIGHT_PERSIST_DEBOUNCE_MS = 150;
 
 const DATA_URI_PERSIST_LIMIT = 256;
 
 const cache = new Map<string, number>();
 let hydrated = false;
+let dirty = false;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let flushListenersBound = false;
 
 export function imageHeightKey(resolvedSrc: string, widthPx: number | null): string {
   return `${resolvedSrc}|${widthPx ?? "auto"}`;
@@ -80,6 +84,39 @@ function persist(): void {
   }
 }
 
+export function flushImageHeightCache(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!dirty) return;
+  dirty = false;
+  persist();
+}
+
+function ensureFlushListeners(): void {
+  if (flushListenersBound) return;
+  flushListenersBound = true;
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", flushImageHeightCache);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushImageHeightCache();
+    });
+  }
+}
+
+function schedulePersist(): void {
+  dirty = true;
+  ensureFlushListeners();
+  if (persistTimer !== null) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    flushImageHeightCache();
+  }, IMAGE_HEIGHT_PERSIST_DEBOUNCE_MS);
+}
+
 export function getImageHeight(key: string): number | undefined {
   hydrate();
   const val = cache.get(key);
@@ -109,10 +146,15 @@ export function setImageHeight(key: string, heightPx: number): void {
     if (oldest === undefined) break;
     cache.delete(oldest);
   }
-  if (shouldPersistKey(key)) persist();
+  if (shouldPersistKey(key)) schedulePersist();
 }
 
 export function resetImageHeightCacheForTest(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  dirty = false;
   cache.clear();
   hydrated = false;
 }
